@@ -1,6 +1,6 @@
 import path from "node:path";
 import * as readline from "node:readline";
-import { runAgentMode, closeMcpClients } from "./agent.ts";
+import { runAgentMode, closeMcpClients, abortActiveRun } from "./agent.ts";
 import {
   createNewSessionPath,
   getSessionFileByID,
@@ -184,9 +184,9 @@ export async function runReplMode(options: {
   // Graceful SIGINT handling
   process.on("SIGINT", () => {
     if (isRunning) {
+      // Abort the in-flight model stream / remaining tool calls; the prompt returns via the run loop
+      abortActiveRun();
       process.stdout.write(colors.yellow("\n⚠️ Generation interrupted.\n"));
-      isRunning = false;
-      ask();
     } else {
       process.stdout.write(colors.dim("\nGoodbye! 👋\n"));
       closeMcpClients().finally(() => process.exit(0));
@@ -214,29 +214,19 @@ export async function runReplMode(options: {
       continue;
     }
 
+    let input = rawLine.trim();
     if (isMultiLineMode) {
       if (trimmed === '"""' || trimmed === "'''" || trimmed === "/end") {
+        // Closing delimiter: submit the buffered block as the prompt
         isMultiLineMode = false;
-        const fullPrompt = multiLineBuffer.join("\n").trim();
+        input = multiLineBuffer.join("\n").trim();
         multiLineBuffer = [];
-        if (!fullPrompt) {
-          ask();
-          continue;
-        }
       } else {
         multiLineBuffer.push(rawLine);
         ask();
         continue;
       }
     }
-
-    const input = (
-      isMultiLineMode
-        ? ""
-        : multiLineBuffer.length > 0
-          ? multiLineBuffer.join("\n")
-          : rawLine
-    ).trim();
     if (!input) {
       ask();
       continue;

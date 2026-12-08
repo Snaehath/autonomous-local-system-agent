@@ -1,4 +1,3 @@
-import OpenAI from "openai";
 import fs from "node:fs";
 import path from "node:path";
 import { McpClient, type McpToolSchema } from "./mcp-client.ts";
@@ -38,31 +37,24 @@ import {
   executeTool,
 } from "./tool-dispatcher.ts";
 import { dbManager } from "./connectors/db-manager.ts";
+import { streamChat } from "./llm.ts";
 import { getModelRuntime } from "../src/runtime/model-runtime.ts";
 import type { ModelMetadata } from "../src/models/types.ts";
 
 // Constants
-const PLACEHOLDER_RE =
-  /^(?:[/\\])?(?:(?:path|your)[/\\]to[/\\](?:your[/\\])?|your[/\\]project[/\\])/i;
-
 const TOOL_CALL_OBJ_RE =
   /\{[^{}]*"(?:name|function|tool)"\s*:\s*"[^"]+"[^{}]*\}/g;
 
 const MCP_CONFIG_PATH = path.resolve(process.cwd(), ".agents", "mcp.json");
 
-// Module-level singletons
-let _llmInstance: OpenAI | null = null;
-let _llmKey = "";
+// Abort controller for the run in progress (REPL Ctrl-C cancels the active generation)
+let _activeAbort: AbortController | null = null;
 
-function getLlmClient(): OpenAI {
-  const apiKey = process.env.OPENROUTER_API_KEY ?? "";
-  const baseURL = process.env.OPENROUTER_BASE_URL ?? "https://openrouter.ai/api/v1";
-  const cacheKey = `${apiKey}|${baseURL}`;
-  if (!_llmInstance || cacheKey !== _llmKey) {
-    _llmInstance = new OpenAI({ apiKey, baseURL });
-    _llmKey = cacheKey;
-  }
-  return _llmInstance;
+// Cancel the agent run in progress, if any. Returns true when a run was aborted.
+export function abortActiveRun(): boolean {
+  if (!_activeAbort || _activeAbort.signal.aborted) return false;
+  _activeAbort.abort();
+  return true;
 }
 
 // MCP client singleton map cached per process lifetime
@@ -74,8 +66,9 @@ async function getMcpClients(): Promise<Map<string, McpClient>> {
   return _mcpClients;
 }
 
-// Call on exit or SIGINT to clean up MCP child processes
+// Call on exit or SIGINT to clean up MCP child processes and LSP servers
 export async function closeMcpClients(): Promise<void> {
+  lspService.closeAll();
   if (!_mcpClients) return;
   for (const client of _mcpClients.values()) client.close();
   _mcpClients = null;
@@ -201,39 +194,7 @@ function matchKnownTool(name: string, knownTools: Set<string>): string | null {
 // Extract embedded tool calls from text
 export function extractEmbeddedToolCall(
   content: string,
-  knownTools: Set<string> = new Set([
-    "Read",
-    "Write",
-    "Delete",
-    "DeleteFile",
-    "RemoveFile",
-    "Edit",
-    "Glob",
-    "Grep",
-    "Find",
-    "Tree",
-    "Inspect",
-    "ToolSearch",
-    "ToolsAvailable",
-    "ExtractSymbols",
-    "SummarizeFile",
-    "ContextExtract",
-    "SummarizeDiff",
-    "CausalAnalyze",
-    "DeadCodeScan",
-    "Bash",
-    "WebSearch",
-    "Calculator",
-    "Calculate",
-    "calculator",
-    "Weather",
-    "get_weather",
-    "weather",
-    "LSP_Definition",
-    "LSP_References",
-    "LSP_DocumentSymbols",
-    "LSP_Hover",
-  ]),
+  knownTools: Set<string> = new Set(BUILTIN_TOOLS.map((t) => t.function.name)),
 ): any | null {
   const candidates: string[] = [];
 
@@ -401,20 +362,68 @@ function cleanAssistantContent(raw: string): string {
 // Load MCP clients
 async function loadMcpClients(): Promise<Map<string, McpClient>> {
   const clients = new Map<string, McpClient>();
-  if (!fs.existsSync(MCP_CONFIG_PATH)) return clients;
 
-  let config: {
-    servers?: Array<{ id: string; command: string; args?: string[] }>;
+  const serverConfigs: Array<{
+    id: string;
+    command: string;
+    args?: string[];
+    env?: Record<string, string>;
+  }> = [];
+
+  // Helper to extract configs from raw JSON content
+  const ingestConfig = (raw: any) => {
+    if (!raw || typeof raw !== "object") return;
+    if (Array.isArray(raw.servers)) {
+      for (const s of raw.servers) {
+        if (s && s.id && s.command && !serverConfigs.some((e) => e.id === s.id)) {
+          serverConfigs.push({
+            id: s.id,
+            command: s.command,
+            args: s.args,
+            env: s.env,
+          });
+        }
+      }
+    }
+    const mcpServers = raw.mcpServers || raw.mcp_servers;
+    if (mcpServers && typeof mcpServers === "object") {
+      for (const [id, s] of Object.entries<any>(mcpServers)) {
+        if (s && s.command && !serverConfigs.some((e) => e.id === id)) {
+          serverConfigs.push({
+            id,
+            command: s.command,
+            args: s.args,
+            env: s.env,
+          });
+        }
+      }
+    }
   };
-  try {
-    config = JSON.parse(fs.readFileSync(MCP_CONFIG_PATH, "utf-8"));
-  } catch (e: any) {
-    process.stderr.write(`[MCP] Failed to parse mcp.json: ${e.message}\n`);
-    return clients;
+
+  // 1. Load project-level .agents/mcp.json
+  if (fs.existsSync(MCP_CONFIG_PATH)) {
+    try {
+      ingestConfig(JSON.parse(fs.readFileSync(MCP_CONFIG_PATH, "utf-8")));
+    } catch (e: any) {
+      process.stderr.write(`[MCP] Failed to parse .agents/mcp.json: ${e.message}\n`);
+    }
   }
 
-  for (const srv of config.servers ?? []) {
-    const client = new McpClient(srv.id, srv.command, srv.args ?? []);
+  // 2. Optional extra config file (MCP_CONFIG_PATH), e.g. a shared global mcpServers JSON.
+  //    Project-level servers win on id collisions because they were ingested first.
+  const extraConfigPath = process.env.MCP_CONFIG_PATH?.trim();
+  if (extraConfigPath) {
+    const home = process.env.USERPROFILE || process.env.HOME || "";
+    const resolved = path.resolve(extraConfigPath.replace(/^~(?=$|[/\\])/, home));
+    try {
+      ingestConfig(JSON.parse(fs.readFileSync(resolved, "utf-8")));
+    } catch (e: any) {
+      process.stderr.write(`[MCP] Failed to read MCP_CONFIG_PATH (${resolved}): ${e.message}\n`);
+    }
+  }
+
+  for (const srv of serverConfigs) {
+    const client = new McpClient(srv.id, srv.command, srv.args ?? [], srv.env ?? {});
     try {
       await client.connect();
       clients.set(srv.id, client);
@@ -516,6 +525,29 @@ Execution Guidelines:
 • Security: Never access private keys (.ssh), credentials, or root system files. Never output raw JSON tool schemas in final responses.`;
 }
 
+// Tools whose file_path argument must pass the sensitive-path guardrail
+const PATH_GUARDED_TOOLS = new Set(["Read", "Write", "Edit", "Tree", "ExtractSymbols", "SummarizeFile", "ContextExtract"]);
+
+// Keyword heuristics for the live "thinking" status line
+function getThinkingStage(elapsedMs: number, buffer: string): string {
+  const lower = buffer.toLowerCase().slice(-300);
+  if (/finally|in summary|conclusion|so the answer|now produce|final result|respond with/.test(lower)) {
+    return "Finalizing response";
+  }
+  if (/check|verify|validate|ensure|confirm/.test(lower)) return "Validating solution";
+  if (/step|order|structure|format|sequence/.test(lower)) return "Synthesizing steps";
+  if (elapsedMs > 18000) return "Finalizing logic";
+  if (elapsedMs > 8000) return "Synthesizing solution";
+  if (elapsedMs > 2500) return "Analyzing approach";
+  return "Thinking";
+}
+
+// Content that looks like a raw JSON tool call should not be streamed to the user
+function looksLikeToolCallJson(text: string): boolean {
+  const t = text.trimStart();
+  return t.startsWith("{") || t.startsWith("```json") || t.startsWith('["') || /^"[A-Za-z_]+"\s*,/.test(t);
+}
+
 // Core agent loop
 export async function runAgentMode(
   prompt: string,
@@ -526,10 +558,9 @@ export async function runAgentMode(
   onToken?: (token: string) => void,
   imagePaths?: string[],
 ): Promise<string> {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
+  // In server mode stdout is the JSON-RPC channel: route all progress UI to stderr
+  const ui = (text: string) => (mode === "server" ? process.stderr : process.stdout).write(text);
 
-  const llm = getLlmClient();
   const modelRuntime = getModelRuntime();
   if (modelRuntime.listModels().length === 0) {
     await modelRuntime.initialize();
@@ -538,169 +569,104 @@ export async function runAgentMode(
   const rawModel = process.env.MODEL || "auto";
   const hasImages = Boolean(imagePaths && imagePaths.length > 0);
   const resolvedModelMetadata =
-    rawModel === "auto"
-      ? modelRuntime.resolveModel({ requiresVision: hasImages })
-      : (modelRuntime.registry.get(rawModel) || modelRuntime.resolveModel({ requiresVision: hasImages }));
+    (rawModel !== "auto" && modelRuntime.registry.get(rawModel)) ||
+    modelRuntime.resolveModel({ requiresVision: hasImages, requiresTools: true });
 
   const model = resolvedModelMetadata.id;
-  const agentName =
-    resolvedModelMetadata.displayName || process.env.AGENT_NAME || "Autonomous Local System Agent";
+  const agentName = process.env.AGENT_NAME || resolvedModelMetadata.displayName || "Local Agent";
 
-  // Discover and merge MCP tools
+  // Discover MCP tools (clients persist for the process lifetime)
   const mcpClients = await getMcpClients();
   const mcpTools: McpToolSchema[] = [];
   for (const c of mcpClients.values()) mcpTools.push(...c.getTools());
-  
-  // Setup Tool Discovery Registry
+
   setupToolRegistry(mcpTools);
   const isDbActive = dbManager.isConnected();
 
-  // Adaptive Semantic Tool Router: Scan prompt + recent conversation context to auto-activate domain tools
+  // Adaptive tool router: scan prompt + recent context to auto-activate domain tools
   const recentHistoryText = messages
     .slice(-3)
     .map((m) => (typeof m.content === "string" ? m.content : ""))
     .join(" ");
-  const contextForRouting = `${prompt} ${recentHistoryText}`;
-  toolRegistry.autoRoute(contextForRouting, isDbActive);
+  toolRegistry.autoRoute(`${prompt} ${recentHistoryText}`, isDbActive);
 
-  let allTools = BUILTIN_TOOLS.filter((t) => {
-    if (t.type === "function" && t.function.name.startsWith("db_")) {
-      return isDbActive;
-    }
-    return true;
-  });
-  allTools.push(...mcpTools);
+  let allTools: Array<{ type: string; function: { name: string; description?: string; parameters?: any } }> = [
+    ...BUILTIN_TOOLS.filter((t) => !t.function.name.startsWith("db_") || isDbActive),
+    ...mcpTools,
+  ];
 
-  // Discover and match skills
   const skills = loadAllSkills();
   const activeSkill = matchSkill(prompt, skills);
-
-  // Enforce tool restrictions if active skill specifies allowed tools
-  if (activeSkill?.tools && activeSkill.tools.length > 0) {
-    const allowedSet = new Set(activeSkill.tools);
-    allTools = allTools.filter(
-      (t) =>
-        allowedSet.has(t.function.name) ||
-        allowedSet.has(t.function.name.replace(/^mcp__[^_]+__/, "")),
-    );
-  }
-
-  const allToolNames = new Set([
-    "Read",
-    "Write",
-    "Edit",
-    "Glob",
-    "Grep",
-    "Find",
-    "Tree",
-    "Inspect",
-    "ToolSearch",
-    "ToolsAvailable",
-    "ExtractSymbols",
-    "SummarizeFile",
-    "ContextExtract",
-    "SummarizeDiff",
-    "CausalAnalyze",
-    "DeadCodeScan",
-    "Bash",
-    "WebSearch",
-    "Calculator",
-    "Weather",
-    ...allTools.map((t) => t.function.name),
-  ]);
-
-  // Discover and match active persona
   const activePersona = resolvePersona(process.env.PERSONA);
 
-  // Enforce tool restrictions if active persona specifies allowed tools
-  if (activePersona?.allowedTools && activePersona.allowedTools.length > 0) {
-    const allowedSet = new Set(activePersona.allowedTools);
+  // Skills and personas may restrict the tool set
+  const restrictTo = (allowed: string[] | undefined) => {
+    if (!allowed || allowed.length === 0) return;
+    const allowedSet = new Set(allowed);
     allTools = allTools.filter(
-      (t) =>
-        allowedSet.has(t.function.name) ||
-        allowedSet.has(t.function.name.replace(/^mcp__[^_]+__/, "")),
+      (t) => allowedSet.has(t.function.name) || allowedSet.has(t.function.name.replace(/^mcp__[^_]+__/, "")),
     );
-  }
+  };
+  restrictTo(activeSkill?.tools);
+  restrictTo(activePersona?.allowedTools);
+  const isRestricted = Boolean(activeSkill?.tools?.length || activePersona?.allowedTools?.length);
 
-  // Notify skill activation in terminal
+  const allToolNames = new Set([...BUILTIN_TOOLS.map((t) => t.function.name), ...allTools.map((t) => t.function.name)]);
+
   if (activeSkill) {
-    process.stdout.write(
-      `  ${colors.dim("↳")} ${colors.boldMagenta(`[Skill: ${activeSkill.name}]`)} ${colors.gray(activeSkill.description.slice(0, 70))}...\n`,
-    );
+    ui(`  ${colors.dim("↳")} ${colors.boldMagenta(`[Skill: ${activeSkill.name}]`)} ${colors.gray(activeSkill.description.slice(0, 70))}...\n`);
   }
-
-  // Notify persona activation in terminal
   if (activePersona) {
-    process.stdout.write(
-      `  ${colors.dim("↳")} ${colors.boldCyan(`[Persona: ${activePersona.name}]`)} ${colors.gray(activePersona.description.slice(0, 70))}...\n`,
-    );
+    ui(`  ${colors.dim("↳")} ${colors.boldCyan(`[Persona: ${activePersona.name}]`)} ${colors.gray(activePersona.description.slice(0, 70))}...\n`);
   }
 
-  // System prompt
-  const registeredModels = modelRuntime.listModels();
   const systemPromptContent = buildAgentSystemPrompt({
     agentName,
     activeModel: resolvedModelMetadata,
-    registeredModels,
+    registeredModels: modelRuntime.listModels(),
     mcpTools,
     skills,
     activeSkill,
     activePersona,
   });
 
+  // Keep system prompt synchronized with active model, persona, and skill state
   if (messages.length === 0 || messages[0].role !== "system") {
-    messages.unshift({
-      role: "system",
-      content: systemPromptContent,
-    });
+    messages.unshift({ role: "system", content: systemPromptContent });
   } else {
-    // Keep system prompt synchronized with active model, persona, and skill state
     messages[0].content = systemPromptContent;
   }
 
   // Build multimodal user message if images are attached
   const contentBlocks: any[] = [{ type: "text", text: prompt }];
-
-  if (imagePaths && imagePaths.length > 0) {
-    for (const imgPath of imagePaths) {
-      const dataUrl = encodeLocalImageToDataUrl(imgPath);
-      if (dataUrl) {
-        contentBlocks.push({
-          type: "image_url",
-          image_url: { url: dataUrl },
-        });
-      } else {
-        process.stderr.write(`[Vision] Warning: Image file not found: ${imgPath}\n`);
-      }
+  for (const imgPath of imagePaths ?? []) {
+    const dataUrl = encodeLocalImageToDataUrl(imgPath);
+    if (dataUrl) {
+      contentBlocks.push({ type: "image_url", image_url: { url: dataUrl } });
+    } else {
+      process.stderr.write(`[Vision] Warning: Image file not found: ${imgPath}\n`);
     }
   }
 
   if (contentBlocks.length > 1) {
     if (!resolvedModelMetadata.capabilities.vision) {
-      process.stdout.write(
-        `  ${colors.dim("↳")} ${colors.boldYellow("⚠️ Note:")} ${colors.gray(`${resolvedModelMetadata.displayName} may not support vision. For best image analysis, switch to a vision-capable model.\n`)}`,
-      );
+      ui(`  ${colors.dim("↳")} ${colors.boldYellow("⚠️ Note:")} ${colors.gray(`${resolvedModelMetadata.displayName} may not support vision. Switch to a vision-capable model for image analysis.\n`)}`);
     } else {
-      process.stdout.write(
-        `  ${colors.dim("↳")} ${colors.boldGreen("📷 [Vision Input]")} ${colors.cyan(`${contentBlocks.length - 1} image(s) loaded into context`)}\n`,
-      );
+      ui(`  ${colors.dim("↳")} ${colors.boldGreen("📷 [Vision Input]")} ${colors.cyan(`${contentBlocks.length - 1} image(s) loaded into context`)}\n`);
     }
   }
 
   const userMessage =
-    contentBlocks.length > 1
-      ? { role: "user", content: contentBlocks }
-      : { role: "user", content: prompt };
+    contentBlocks.length > 1 ? { role: "user", content: contentBlocks } : { role: "user", content: prompt };
 
   messages.push(userMessage);
-  if (sessionFilePath)
-    appendSessionMessage(sessionFilePath, userMessage);
+  if (sessionFilePath) appendSessionMessage(sessionFilePath, userMessage);
 
   const actionLog: string[] = [];
-  const MAX_TURNS = 8;
+  const MAX_TURNS = Number.parseInt(process.env.AGENT_MAX_TURNS ?? "", 10) || 12;
   let turns = 0;
+  let totalErrors = 0;
 
-  // Load permission, hooks, and security guardrail configuration
   const permConfig = getCachedPermConfig();
   const runtimePermCache = new Map<string, PermissionAction>();
   const hooksConfig = getCachedHooksConfig();
@@ -709,10 +675,12 @@ export async function runAgentMode(
   const sessionId = sessionFilePath
     ? path.basename(sessionFilePath, ".jsonl")
     : "session_" + Date.now().toString(36);
-  // Lifecycle State Machine: UNDERSTANDING
+
+  const abort = new AbortController();
+  _activeAbort = abort;
+
   stateMachine.transitionTo("UNDERSTANDING", { sessionId, prompt });
 
-  // Load and execute Request Middleware Pipeline
   await middlewarePipeline.loadUserMiddlewares();
   const reqCtx = await middlewarePipeline.executeBeforeRequest({
     sessionId,
@@ -726,45 +694,39 @@ export async function runAgentMode(
 
   if (reqCtx.shortCircuitResponse) {
     stateMachine.transitionTo("COMPLETED", { sessionId, shortCircuited: true });
+    _activeAbort = null;
     return reqCtx.shortCircuitResponse;
   }
 
-  // Emit session.started event
-  eventBus.emit({
-    type: "session.started",
-    sessionId,
-    model,
-    timestamp: new Date().toISOString(),
-  });
+  eventBus.emit({ type: "session.started", sessionId, model, timestamp: new Date().toISOString() });
 
   const modelStats = await fetchModelContextStats(model);
+  const numCtx = modelStats.configuredContextLength || 16384;
 
   try {
     while (turns++ < MAX_TURNS) {
+      if (abort.signal.aborted) return "⚠️ Interrupted.";
+
       const turnStart = performance.now();
       let firstTokenTime = 0;
       let turnToolTimeMs = 0;
       let turnErrors = 0;
 
-      const thinkingEffort = process.env.THINKING_EFFORT?.toLowerCase().trim();
+      const thinkingEffort = process.env.THINKING_EFFORT?.toLowerCase().trim() || undefined;
 
-      // Lifecycle State Machine: PLANNING
       stateMachine.transitionTo("PLANNING", { sessionId, turn: turns });
-
-      // Emit model.started event
       eventBus.emit({
         type: "model.started",
         sessionId,
         turn: turns,
         model,
-        prompt: typeof prompt === "string" ? prompt : JSON.stringify(prompt),
+        prompt,
         thinkingEffort,
         timestamp: new Date().toISOString(),
       });
 
-      // Intelligent low-VRAM history compaction
-      const { messages: compactedMessages, compacted: didCompact } =
-        compressHistory(messages, modelStats.configuredContextLength || 8000);
+      // Low-VRAM history compaction against the real context window
+      const { messages: compactedMessages, compacted: didCompact } = compressHistory(messages, numCtx);
       if (didCompact) {
         eventBus.emit({
           type: "context.compacted",
@@ -775,36 +737,13 @@ export async function runAgentMode(
         });
       }
 
-      const targetNumCtx = modelStats.configuredContextLength || 8192;
-      const requestPayload: any = {
-        model,
+      const stream = streamChat(resolvedModelMetadata, {
         messages: trimContextMessages(compactedMessages),
-        tools: (activeSkill?.tools || activePersona?.allowedTools) ? allTools : toolRegistry.getActiveSchemas(),
-        num_ctx: targetNumCtx,
-        options: {
-          num_ctx: targetNumCtx,
-        },
-        extra_body: {
-          num_ctx: targetNumCtx,
-          options: {
-            num_ctx: targetNumCtx,
-          },
-        },
-        stream: true,
-      };
-
-      if (thinkingEffort) {
-        if (thinkingEffort === "off" || thinkingEffort === "none") {
-          requestPayload.enable_thinking = false;
-          requestPayload.think = false;
-        } else if (["low", "medium", "high"].includes(thinkingEffort)) {
-          requestPayload.enable_thinking = true;
-          requestPayload.reasoning_effort = thinkingEffort;
-          requestPayload.think = thinkingEffort;
-        }
-      }
-
-      const stream = (await llm.chat.completions.create(requestPayload)) as any;
+        tools: isRestricted ? allTools : toolRegistry.getActiveSchemas(),
+        numCtx,
+        thinkingEffort,
+        signal: abort.signal,
+      });
 
       let fullContent = "";
       let inReasoningField = false;
@@ -813,103 +752,46 @@ export async function runAgentMode(
       let thinkingStartTime = 0;
       let lastCommentaryUpdate = 0;
       let spinnerIdx = 0;
+      let usage: { promptTokens: number; completionTokens: number; generationMs?: number } | undefined;
       const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-      const getThinkingStage = (elapsedMs: number, buffer: string): string => {
-        const lower = buffer.toLowerCase().slice(-300);
-
-        if (
-          lower.includes("finally") ||
-          lower.includes("in summary") ||
-          lower.includes("conclusion") ||
-          lower.includes("so the answer") ||
-          lower.includes("now produce") ||
-          lower.includes("final result") ||
-          lower.includes("respond with")
-        ) {
-          return "Finalizing response";
-        }
-
-        if (
-          lower.includes("check") ||
-          lower.includes("verify") ||
-          lower.includes("validate") ||
-          lower.includes("ensure") ||
-          lower.includes("confirm")
-        ) {
-          return "Validating solution";
-        }
-
-        if (
-          lower.includes("step") ||
-          lower.includes("order") ||
-          lower.includes("structure") ||
-          lower.includes("format") ||
-          lower.includes("sequence")
-        ) {
-          return "Synthesizing steps";
-        }
-
-        if (elapsedMs > 18000) return "Finalizing logic";
-        if (elapsedMs > 8000) return "Synthesizing solution";
-        if (elapsedMs > 2500) return "Analyzing approach";
-        return "Thinking";
-      };
 
       const updateThinkingCommentary = (snippet: string) => {
         thinkingBuffer += snippet;
         const now = performance.now();
         if (now - lastCommentaryUpdate < 80) return;
         lastCommentaryUpdate = now;
-
         const elapsedMs = now - thinkingStartTime;
-        const elapsedSec = (elapsedMs / 1000).toFixed(1);
-        const stage = getThinkingStage(elapsedMs, thinkingBuffer);
-        const frame = SPINNER_FRAMES[spinnerIdx % SPINNER_FRAMES.length];
-        spinnerIdx++;
-
-        process.stdout.write(
-          `\r\x1b[2K  ${colors.boldCyan(frame)} ${colors.boldYellow(stage)} ${colors.gray(`(${elapsedSec}s)...`)}`,
-        );
+        const frame = SPINNER_FRAMES[spinnerIdx++ % SPINNER_FRAMES.length];
+        ui(`\r\x1b[2K  ${colors.boldCyan(frame)} ${colors.boldYellow(getThinkingStage(elapsedMs, thinkingBuffer))} ${colors.gray(`(${(elapsedMs / 1000).toFixed(1)}s)...`)}`);
       };
 
       const finishThinking = () => {
         if (!thinkingStartTime) return;
         const totalSec = ((performance.now() - thinkingStartTime) / 1000).toFixed(1);
         thinkingStartTime = 0;
-        process.stdout.write(
-          `\r\x1b[2K  ${colors.dim("✨")} ${colors.gray(`Thought for ${totalSec}s`)}\n\n`,
-        );
+        ui(`\r\x1b[2K  ${colors.dim("✨")} ${colors.gray(`Thought for ${totalSec}s`)}\n\n`);
       };
 
-      const toolCallsMap = new Map<
-        number,
-        { id?: string; name: string; args: string }
-      >();
+      const toolCallsMap = new Map<number, { id?: string; name: string; args: string }>();
 
       try {
-        for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta as any;
-          if (!delta) continue;
-
-          const reasoningChunk =
-            delta.reasoning_content || delta.reasoning || delta.thinking || "";
-
-          if (delta.content || delta.tool_calls || reasoningChunk) {
-            if (!firstTokenTime) firstTokenTime = performance.now();
+        for await (const delta of stream) {
+          if (delta.usage) usage = delta.usage;
+          if ((delta.content || delta.toolCalls || delta.reasoning) && !firstTokenTime) {
+            firstTokenTime = performance.now();
           }
 
-          // 1. Handle dedicated reasoning_content chunk
-          if (reasoningChunk) {
+          // 1. Dedicated reasoning channel
+          if (delta.reasoning) {
             if (!inReasoningField) {
               inReasoningField = true;
               thinkingStartTime = performance.now();
               thinkingBuffer = "";
             }
-            updateThinkingCommentary(reasoningChunk);
+            updateThinkingCommentary(delta.reasoning);
           }
 
-          // 2. Handle content chunk
+          // 2. Content channel (may embed <think> tags from older local models)
           if (delta.content) {
             if (inReasoningField) {
               inReasoningField = false;
@@ -917,8 +799,6 @@ export async function runAgentMode(
             }
 
             let text = delta.content;
-
-            // Check if <think> tag opened in content
             if (text.includes("<think>")) {
               inThinkTag = true;
               thinkingStartTime = performance.now();
@@ -928,7 +808,6 @@ export async function runAgentMode(
               text = parts[1] ?? "";
             }
 
-            // If currently inside <think> block
             if (inThinkTag) {
               if (text.includes("</think>")) {
                 const parts = text.split("</think>");
@@ -948,104 +827,82 @@ export async function runAgentMode(
                 type: "token.streamed",
                 sessionId,
                 token: text,
-                isReasoning: inReasoningField || inThinkTag,
+                isReasoning: false,
                 timestamp: new Date().toISOString(),
               });
-            }
-            if (onToken && text) {
-              const trimmed = fullContent.trimStart();
-              const isJsonToolCall =
-                trimmed.startsWith("{") ||
-                trimmed.startsWith("```json") ||
-                trimmed.startsWith('"Read"') ||
-                trimmed.startsWith('"Write"') ||
-                trimmed.startsWith('"Bash"') ||
-                trimmed.startsWith('"WebSearch"') ||
-                trimmed.startsWith('"GetTime"') ||
-                trimmed.startsWith('"get_time"') ||
-                trimmed.startsWith('"LSP_') ||
-                trimmed.startsWith('["');
-              if (!isJsonToolCall) {
-                onToken(text);
-              }
+              if (onToken && !looksLikeToolCallJson(fullContent)) onToken(text);
             }
           }
 
-          if (delta.tool_calls) {
+          // 3. Tool call deltas (accumulated by index)
+          if (delta.toolCalls) {
             finishThinking();
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              const existing = toolCallsMap.get(idx) ?? {
-                id: tc.id,
-                name: "",
-                args: "",
-              };
+            for (const tc of delta.toolCalls) {
+              const existing = toolCallsMap.get(tc.index) ?? { id: tc.id, name: "", args: "" };
               if (tc.id) existing.id = tc.id;
-              if (tc.function?.name) existing.name += tc.function.name;
-              if (tc.function?.arguments) existing.args += tc.function.arguments;
-              toolCallsMap.set(idx, existing);
+              if (tc.name) existing.name += tc.name;
+              if (tc.arguments) existing.args += tc.arguments;
+              toolCallsMap.set(tc.index, existing);
             }
           }
         }
       } catch (streamErr: any) {
         finishThinking();
-        if (streamErr?.message?.includes("unexpected EOF") || streamErr?.message?.includes("terminated")) {
-          if (!fullContent && toolCallsMap.size === 0) {
-            throw new Error(`Ollama model stream closed unexpectedly (${streamErr.message}). Ensure Ollama is running and has sufficient VRAM.`);
-          }
+        if (abort.signal.aborted || streamErr?.name === "AbortError") return "⚠️ Interrupted.";
+        const msg = String(streamErr?.message ?? streamErr);
+        if (/unexpected EOF|terminated/i.test(msg) && (fullContent || toolCallsMap.size > 0)) {
+          // Partial output survived a dropped connection: keep what we have
+        } else if (/unexpected EOF|terminated/i.test(msg)) {
+          throw new Error(`Model stream closed unexpectedly (${msg}). Ensure Ollama is running and has enough memory.`);
         } else {
           throw streamErr;
         }
       }
 
       finishThinking();
+      const streamEnd = performance.now();
 
-      // Convert tool calls map to array
       let toolCalls = Array.from(toolCallsMap.values()).map((tc) => ({
         id: tc.id || "call_" + Math.random().toString(36).slice(2, 9),
         type: "function",
-        function: {
-          name: tc.name,
-          arguments: tc.args,
-        },
+        function: { name: tc.name, arguments: tc.args },
       }));
 
-      // Fallback extraction for local models that output tool JSON into content
+      // Fallback extraction for local models that emit tool JSON as plain content
       if (toolCalls.length === 0 && fullContent) {
         const tc = extractEmbeddedToolCall(fullContent, allToolNames);
-        if (tc) {
-          toolCalls = [tc];
-        }
+        if (tc) toolCalls = [tc];
       }
 
-      // Final response check
-      if (toolCalls.length === 0) {
-        const turnEnd = performance.now();
-        const ttft_ms = firstTokenTime
-          ? Math.round(firstTokenTime - turnStart)
-          : Math.round(turnEnd - turnStart);
-        const generation_time_ms = firstTokenTime
-          ? Math.round(turnEnd - firstTokenTime)
-          : 0;
-        const output_tokens = estimateTokens(fullContent);
-        const input_tokens = estimateMessagesTokens(messages);
-        const context_tokens = input_tokens + output_tokens;
+      // Turn metrics, measured at stream end (excludes tool time); prefer provider-reported counts/durations
+      const turnMetrics = (extraOutputText = "") => {
+        const ttft_ms = Math.round((firstTokenTime || streamEnd) - turnStart);
+        const generation_time_ms = Math.round(
+          usage?.generationMs ?? (firstTokenTime ? streamEnd - firstTokenTime : 0),
+        );
+        const output_tokens = usage?.completionTokens || estimateTokens(fullContent) + estimateTokens(extraOutputText);
+        const input_tokens = usage?.promptTokens || estimateMessagesTokens(messages);
         const genSec = generation_time_ms / 1000;
-        const tokens_per_second =
-          genSec > 0 ? Math.round((output_tokens / genSec) * 10) / 10 : 0;
+        return {
+          ttft_ms,
+          generation_time_ms,
+          output_tokens,
+          input_tokens,
+          context_tokens: input_tokens + output_tokens,
+          tokens_per_second: genSec > 0 ? Math.round((output_tokens / genSec) * 10) / 10 : 0,
+        };
+      };
 
+      // Final response
+      if (toolCalls.length === 0) {
+        const m = turnMetrics();
         recordTurnTelemetry({
           session_id: sessionId,
           turn: turns,
-          model: model,
-          input_tokens,
-          output_tokens,
-          context_tokens,
+          model,
+          ...m,
           model_context_limit: modelStats.modelContextLength,
           configured_context_limit: modelStats.configuredContextLength,
-          ttft_ms,
-          generation_time_ms,
-          tokens_per_second,
           tool_calls: 0,
           tool_time_ms: 0,
           errors: 0,
@@ -1055,12 +912,9 @@ export async function runAgentMode(
         const cleaned = cleanAssistantContent(fullContent);
         const rawFinal =
           cleaned ||
-          (actionLog.length > 0
-            ? `✅ Completed:\n${actionLog.map((a) => `  • ${a}`).join("\n")}`
-            : "✅ Done.");
+          (actionLog.length > 0 ? `✅ Completed:\n${actionLog.map((a) => `  • ${a}`).join("\n")}` : "✅ Done.");
         const finalContent = sanitizeSecrets(rawFinal);
 
-        // Execute Response Middleware Pipeline
         const resCtx = await middlewarePipeline.executeAfterResponse({
           sessionId,
           rawResponse: fullContent || rawFinal,
@@ -1070,23 +924,21 @@ export async function runAgentMode(
           metadata: reqCtx.metadata,
         });
 
-        // Lifecycle State Machine: COMPLETED
         stateMachine.transitionTo("COMPLETED", { sessionId, turns });
 
         const finalMsg = { role: "assistant", content: resCtx.cleanedResponse };
-        messages.push(finalMsg as any);
+        messages.push(finalMsg);
         if (sessionFilePath) appendSessionMessage(sessionFilePath, finalMsg);
         if (onToken) onToken("\n");
         return resCtx.cleanedResponse;
       }
 
-      // Record assistant turn in history
       const assistantMsg = {
         role: "assistant",
         content: fullContent ? cleanAssistantContent(fullContent) : null,
         tool_calls: toolCalls,
       };
-      messages.push(assistantMsg as any);
+      messages.push(assistantMsg);
       if (sessionFilePath) appendSessionMessage(sessionFilePath, assistantMsg);
 
       // Execute tool calls
@@ -1094,43 +946,35 @@ export async function runAgentMode(
         const args = parseToolArguments(tc.function?.arguments);
         let toolName: string = tc.function?.name ?? "Unknown";
         const filePath = resolveFilePath(args.file_path);
+        let result: string | null = null;
 
-        // Resolve MCP tool by prefix or local name
-        let isMcp = toolName.startsWith("mcp__");
+        if (abort.signal.aborted) {
+          result = "Error: Interrupted by user before execution.";
+        }
+
+        // Resolve MCP tool by prefix or bare local name
         let mcpMatch: { serverId: string; localName: string } | null = null;
-        if (isMcp) {
+        if (toolName.startsWith("mcp__")) {
           const [, serverId, ...rest] = toolName.split("__");
           mcpMatch = { serverId, localName: rest.join("__") };
-        } else {
-          for (const [sId, client] of mcpClients) {
+        } else if (!allToolNames.has(toolName)) {
+          outer: for (const [sId, client] of mcpClients) {
             for (const t of client.getTools()) {
               const local = t.function.name.replace(/^mcp__[^_]+__/, "");
-              if (
-                local.toLowerCase() === toolName.toLowerCase() ||
-                t.function.name.toLowerCase() === toolName.toLowerCase()
-              ) {
+              if (local.toLowerCase() === toolName.toLowerCase()) {
                 mcpMatch = { serverId: sId, localName: local };
                 toolName = t.function.name;
-                isMcp = true;
-                break;
+                break outer;
               }
             }
-            if (mcpMatch) break;
           }
         }
 
         const summary = formatToolSummary(toolName, args, filePath, mcpMatch);
         const target = extractToolTarget(toolName, args, filePath, mcpMatch);
 
-        // Evaluate permissions
-        const { action, rule } = evaluatePermission(
-          toolName,
-          target,
-          permConfig,
-          runtimePermCache,
-        );
-        let result: string | null = null;
-
+        // Permissions
+        const { action, rule } = evaluatePermission(toolName, target, permConfig, runtimePermCache);
         eventBus.emit({
           type: "permission.requested",
           sessionId,
@@ -1140,25 +984,20 @@ export async function runAgentMode(
           timestamp: new Date().toISOString(),
         });
 
-        if (action === "deny") {
-          process.stdout.write(
-            `  ${colors.dim("↳")} ${colors.red(`[⛔ Denied by policy]`)} ${toolName}: ${target} (${rule?.description ?? "Restricted"})\n`,
-          );
+        if (!result && action === "deny") {
+          ui(`  ${colors.dim("↳")} ${colors.red(`[⛔ Denied by policy]`)} ${toolName}: ${target} (${rule?.description ?? "Restricted"})\n`);
           result = `Error: Permission denied by policy for ${toolName}: "${target}". ${rule?.description ? `Reason: ${rule.description}` : ""}`;
-        } else if (action === "ask") {
-          // Lifecycle State Machine: WAITING
-          stateMachine.transitionTo("WAITING", { sessionId, toolName, target });
-          const allowed = await promptUserPermission(
-            toolName,
-            summary,
-            target,
-            runtimePermCache,
-          );
-          if (!allowed) {
-            process.stdout.write(
-              `  ${colors.dim("↳")} ${colors.boldYellow(`[Declined by user]`)} ${toolName}\n`,
-            );
-            result = `Error: User denied permission to execute ${toolName} on "${target}".`;
+        } else if (!result && action === "ask") {
+          if (mode === "server") {
+            // No interactive terminal in server mode: treat "ask" as deny rather than block on stdin
+            result = `Error: ${toolName} on "${target}" requires interactive approval, which is unavailable in server mode.`;
+          } else {
+            stateMachine.transitionTo("WAITING", { sessionId, toolName, target });
+            const allowed = await promptUserPermission(toolName, summary, target, runtimePermCache);
+            if (!allowed) {
+              ui(`  ${colors.dim("↳")} ${colors.boldYellow(`[Declined by user]`)} ${toolName}\n`);
+              result = `Error: User denied permission to execute ${toolName} on "${target}".`;
+            }
           }
         }
 
@@ -1171,51 +1010,37 @@ export async function runAgentMode(
           timestamp: new Date().toISOString(),
         });
 
-        // Security Guardrail 1: Sensitive path protection
-        if (
-          !result &&
-          (toolName === "Read" ||
-            toolName === "Write" ||
-            toolName === "Edit" ||
-            toolName === "Tree" ||
-            toolName.startsWith("LSP_"))
-        ) {
+        // Guardrail 1: sensitive path protection
+        if (!result && (PATH_GUARDED_TOOLS.has(toolName) || toolName.startsWith("LSP_"))) {
           const pathCheck = validatePathSafety(filePath);
           if (!pathCheck.safe) {
-            process.stdout.write(
-              `  ${colors.dim("↳")} ${colors.red(`[⛔ Blocked by Guardrail]`)} ${toolName}: ${filePath} (${pathCheck.reason})\n`,
-            );
+            ui(`  ${colors.dim("↳")} ${colors.red(`[⛔ Blocked by Guardrail]`)} ${toolName}: ${filePath} (${pathCheck.reason})\n`);
             result = `Error: Security Guardrail: Access to "${filePath}" was blocked. ${pathCheck.reason}`;
           }
         }
 
-        // Security Guardrail 2: Dangerous command blocking
+        // Guardrail 2: dangerous command blocking
         if (!result && toolName === "Bash") {
           const cmdCheck = validateCommandSafety(String(args.command ?? ""));
           if (!cmdCheck.safe) {
-            process.stdout.write(
-              `  ${colors.dim("↳")} ${colors.red(`[⛔ Blocked by Guardrail]`)} Bash: ${args.command} (${cmdCheck.reason})\n`,
-            );
+            ui(`  ${colors.dim("↳")} ${colors.red(`[⛔ Blocked by Guardrail]`)} Bash: ${args.command} (${cmdCheck.reason})\n`);
             result = `Error: Security Guardrail: Command "${args.command}" was blocked. ${cmdCheck.reason}`;
           }
         }
 
-        // Security Guardrail 3: Repetitive tool loop prevention
+        // Guardrail 3: repetitive tool loop prevention
         if (!result) {
           const loopCheck = loopDetector.check(toolName, args);
           if (loopCheck.isLooping) {
-            process.stdout.write(
-              `  ${colors.dim("↳")} ${colors.boldYellow(`[⚠️ Loop Guardrail Intercept]`)} ${toolName} repeated ${loopCheck.repeatCount} times\n`,
-            );
+            ui(`  ${colors.dim("↳")} ${colors.boldYellow(`[⚠️ Loop Guardrail Intercept]`)} ${toolName} repeated ${loopCheck.repeatCount} times\n`);
             result = `Error: Guardrail: Detected repetitive tool loop (${loopCheck.repeatCount} identical calls to ${toolName}). Stop retrying and report the issue to the user.`;
           }
         }
 
-        // Notify tool call if allowed
-        if (!result) {
-          // Lifecycle State Machine: EXECUTING
-          stateMachine.transitionTo("EXECUTING", { sessionId, toolName, target, args });
+        const toolExecStart = performance.now();
 
+        if (result === null) {
+          stateMachine.transitionTo("EXECUTING", { sessionId, toolName, target, args });
           eventBus.emit({
             type: "tool.started",
             sessionId,
@@ -1226,59 +1051,29 @@ export async function runAgentMode(
             timestamp: new Date().toISOString(),
           });
 
-          if (notifyTool) {
-            notifyTool(toolName, summary);
-          } else {
-            process.stdout.write(
-              `  ${colors.dim("↳")} ${colors.boldCyan(`[${toolName}]`)} ${colors.gray(summary)}\n`,
-            );
-          }
-        }
+          if (notifyTool) notifyTool(toolName, summary);
+          else ui(`  ${colors.dim("↳")} ${colors.boldCyan(`[${toolName}]`)} ${colors.gray(summary)}\n`);
 
-        // Trigger pre_tool_call lifecycle hooks (e.g. automatic backup)
-        if (result === null) {
-          await executeHooks(
-            "pre_tool_call",
-            { toolName, filePath, target, args },
-            hooksConfig,
-          );
-        }
+          await executeHooks("pre_tool_call", { toolName, filePath, target, args }, hooksConfig);
 
-        const toolExecStart = performance.now();
-
-        // Tool handlers (only execute if not blocked by permission)
-        if (result === null) {
           toolRegistry.activateTool(toolName);
-          const { result: execResult, actionSummary } = await executeTool(
-            toolName,
-            args,
-            filePath,
-            {
-              sessionId,
-              prompt: typeof prompt === "string" ? prompt : JSON.stringify(prompt),
-              messages,
-              actionLog,
-              mcpClients,
-              mcpMatch,
-            },
-          );
+          const { result: execResult, actionSummary } = await executeTool(toolName, args, filePath, {
+            sessionId,
+            prompt,
+            messages,
+            actionLog,
+            mcpClients,
+            mcpMatch,
+          });
           result = execResult;
           if (actionSummary) actionLog.push(actionSummary);
         }
 
         const toolExecDuration = Math.round(performance.now() - toolExecStart);
         turnToolTimeMs += toolExecDuration;
-        const isError = Boolean(
-          result &&
-            (result.startsWith("Error:") ||
-              result.startsWith("Error reading") ||
-              result.startsWith("Error writing")),
-        );
-        if (isError) {
-          turnErrors++;
-        }
+        const isError = /^Error\b/.test(result ?? "");
+        if (isError) turnErrors++;
 
-        // Emit tool.completed event
         eventBus.emit({
           type: "tool.completed",
           sessionId,
@@ -1289,7 +1084,6 @@ export async function runAgentMode(
           timestamp: new Date().toISOString(),
         });
 
-        // Emit file.changed event if file modified
         if (!isError && (toolName === "Write" || toolName === "Edit")) {
           eventBus.emit({
             type: "file.changed",
@@ -1301,14 +1095,8 @@ export async function runAgentMode(
           });
         }
 
-        // Trigger post_tool_call lifecycle hooks
-        await executeHooks(
-          "post_tool_call",
-          { toolName, filePath, target, args, result, isError },
-          hooksConfig,
-        );
+        await executeHooks("post_tool_call", { toolName, filePath, target, args, result, isError }, hooksConfig);
 
-        // Lifecycle State Machine: VERIFYING
         stateMachine.transitionTo("VERIFYING", {
           sessionId,
           toolName,
@@ -1316,66 +1104,43 @@ export async function runAgentMode(
           outputLength: result?.length ?? 0,
         });
 
-        // Record tool result
+        // Record tool result (bounded to protect the context budget)
+        const TOOL_RESULT_LIMIT = 6000;
         let sanitizedResult = sanitizeSecrets(result ?? "");
-        if (sanitizedResult.length > 3000) {
+        if (sanitizedResult.length > TOOL_RESULT_LIMIT) {
           sanitizedResult =
-            sanitizedResult.slice(0, 3000) +
-            `\n... [Truncated ${sanitizedResult.length - 3000} characters to conserve context budget. Use ContextExtract to read specific sections.]`;
+            sanitizedResult.slice(0, TOOL_RESULT_LIMIT) +
+            `\n... [Truncated ${sanitizedResult.length - TOOL_RESULT_LIMIT} characters. Use ContextExtract or Grep to read specific sections.]`;
         }
-        const toolMsg = {
-          role: "tool",
-          tool_call_id: tc.id,
-          content: sanitizedResult,
-        };
+        const toolMsg = { role: "tool", tool_call_id: tc.id, content: sanitizedResult };
         messages.push(toolMsg);
         if (sessionFilePath) appendSessionMessage(sessionFilePath, toolMsg);
       }
 
-      // Record telemetry for tool execution turn
-      const turnEnd = performance.now();
-      const ttft_ms = firstTokenTime
-        ? Math.round(firstTokenTime - turnStart)
-        : Math.round(turnEnd - turnStart);
-      const generation_time_ms = firstTokenTime
-        ? Math.round(turnEnd - firstTokenTime)
-        : 0;
-      const output_tokens =
-        estimateTokens(fullContent) +
-        estimateTokens(JSON.stringify(toolCalls));
-      const input_tokens = estimateMessagesTokens(messages);
-      const context_tokens = input_tokens + output_tokens;
-      const genSec = generation_time_ms / 1000;
-      const tokens_per_second =
-        genSec > 0 ? Math.round((output_tokens / genSec) * 10) / 10 : 0;
+      totalErrors += turnErrors;
 
-      // Emit model.completed event
+      const m = turnMetrics(JSON.stringify(toolCalls));
       eventBus.emit({
         type: "model.completed",
         sessionId,
         turn: turns,
         model,
-        ttftMs: ttft_ms,
-        generationTimeMs: generation_time_ms,
-        tokensPerSecond: tokens_per_second,
-        inputTokens: input_tokens,
-        outputTokens: output_tokens,
-        contextTokens: context_tokens,
+        ttftMs: m.ttft_ms,
+        generationTimeMs: m.generation_time_ms,
+        tokensPerSecond: m.tokens_per_second,
+        inputTokens: m.input_tokens,
+        outputTokens: m.output_tokens,
+        contextTokens: m.context_tokens,
         timestamp: new Date().toISOString(),
       });
 
       recordTurnTelemetry({
         session_id: sessionId,
         turn: turns,
-        model: model,
-        input_tokens,
-        output_tokens,
-        context_tokens,
+        model,
+        ...m,
         model_context_limit: modelStats.modelContextLength,
         configured_context_limit: modelStats.configuredContextLength,
-        ttft_ms,
-        generation_time_ms,
-        tokens_per_second,
         tool_calls: toolCalls.length,
         tool_time_ms: Math.round(turnToolTimeMs),
         errors: turnErrors,
@@ -1398,33 +1163,27 @@ export async function runAgentMode(
       metadata: reqCtx.metadata,
     });
     return resCtx.cleanedResponse;
+  } catch (err: any) {
+    stateMachine.transitionTo("FAILED", { sessionId, error: String(err?.message ?? err) });
+    throw err;
   } finally {
-    // Emit session.ended event
+    if (_activeAbort === abort) _activeAbort = null;
+
     eventBus.emit({
       type: "session.ended",
       sessionId,
       model,
-      totalTurns: turns,
-      durationSec:
-        Math.round(((performance.now() - sessionStartTime) / 1000) * 10) / 10,
+      totalTurns: Math.min(turns, MAX_TURNS),
+      durationSec: Math.round(((performance.now() - sessionStartTime) / 1000) * 10) / 10,
       totalTokens: estimateMessagesTokens(messages),
       actionsCount: actionLog.length,
-      errorsCount: 0,
+      errorsCount: totalErrors,
       timestamp: new Date().toISOString(),
     });
 
-    // Trigger on_session_end lifecycle hooks
-    await executeHooks(
-      "on_session_end",
-      { actionLog, sessionId },
-      hooksConfig,
-    );
+    await executeHooks("on_session_end", { actionLog, sessionId }, hooksConfig);
 
-    // Cleanup MCP clients and LSP servers
-    for (const c of mcpClients.values()) c.close();
-    lspService.closeAll();
-
-    // Lifecycle State Machine: IDLE
+    // MCP clients and LSP servers persist across runs; closeMcpClients() tears them down on exit.
     stateMachine.transitionTo("IDLE", { sessionId });
   }
 }

@@ -47,6 +47,8 @@ export class OllamaProvider implements LLMProvider {
         parameterSize: m.details?.parameter_size,
         quantization: m.details?.quantization_level,
         family: m.details?.family,
+        contextLength: m.details?.context_length,
+        capabilities: Array.isArray(m.capabilities) ? m.capabilities : undefined,
         rawDetails: m.details,
       }));
     } catch (e: any) {

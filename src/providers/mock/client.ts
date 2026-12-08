@@ -48,10 +48,8 @@ export class MockProvider implements LLMProvider {
   }
 
   async inspectModel(modelId: string): Promise<Record<string, any> | undefined> {
-    return {
-      model: modelId,
-      capabilities: modelId.includes("vision") ? ["vision", "tools"] : ["tools", "reasoning"],
-    };
+    // No capability list: lets name-based detection drive mock models, like an older Ollama
+    return { model: modelId };
   }
 
   async chat(request: ChatCompletionRequest): Promise<ChatCompletionResponse> {

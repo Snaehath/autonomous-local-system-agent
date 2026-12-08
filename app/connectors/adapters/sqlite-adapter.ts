@@ -187,7 +187,7 @@ export class SqliteAdapter implements DatabaseAdapter {
   }
 
   async searchColumns(query: string): Promise<ColumnSearchResult[]> {
-    const db = this.getDb();
+    this.getDb(); // throws if not connected
     const tables = await this.listTables();
     const cleanQuery = query.toLowerCase().trim();
     const results: ColumnSearchResult[] = [];

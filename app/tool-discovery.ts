@@ -3,7 +3,18 @@ export { type McpToolSchema };
 
 export interface ToolCatalogItem {
   name: string;
-  category: "filesystem" | "terminal" | "introspection" | "navigation" | "web" | "database" | "mcp" | "specialized";
+  category:
+    | "filesystem"
+    | "terminal"
+    | "introspection"
+    | "navigation"
+    | "web"
+    | "database"
+    | "mcp"
+    | "compression"
+    | "analysis"
+    | "utility"
+    | "specialized";
   description: string;
   schema: any;
   isCore: boolean; // If true, always active in initial context
@@ -76,7 +87,7 @@ class ToolRegistry {
         tools: ["Inspect"],
       },
       {
-        pattern: /\b(weather|forecast|temperature|celsius|fahrenheit|humidity|wind|climate|chennai|london|tokyo)\b/i,
+        pattern: /\b(weather|forecast|temperature|celsius|fahrenheit|humidity|wind|climate)\b/i,
         tools: ["Weather"],
       },
       {
@@ -125,7 +136,31 @@ class ToolRegistry {
       }
     }
 
+    // MCP servers: naming a server in the prompt (e.g. "blender" for server "blender-mcp")
+    // activates all of that server's tools
+    for (const serverId of this.mcpServerIds()) {
+      const keywords = serverId
+        .toLowerCase()
+        .split(/[-_\s]+/)
+        .filter((k) => k.length >= 3 && k !== "mcp" && k !== "server");
+      if (keywords.some((k) => new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text))) {
+        for (const name of this.catalog.keys()) {
+          if (name.startsWith(`mcp__${serverId}__`) && this.activateTool(name)) activated.push(name);
+        }
+      }
+    }
+
     return activated;
+  }
+
+  // Distinct MCP server ids present in the catalog
+  private mcpServerIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const name of this.catalog.keys()) {
+      const m = name.match(/^mcp__(.+?)__/);
+      if (m) ids.add(m[1]);
+    }
+    return ids;
   }
 
   // Get currently active tool schemas for LLM payload
@@ -192,7 +227,7 @@ export function executeToolSearch(query: string, category?: string): string {
     return executeToolsAvailable(category);
   }
 
-  const { results, activated } = toolRegistry.search(q, category);
+  const { results } = toolRegistry.search(q, category);
 
   if (results.length === 0) {
     return `No specialized tools found matching "${q}"${category ? ` in category "${category}"` : ""}.\n\n` + executeToolsAvailable(category);

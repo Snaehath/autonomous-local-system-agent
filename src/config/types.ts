@@ -37,6 +37,7 @@ export interface AppConfig {
   providers: {
     ollama: OllamaProviderConfig;
     openaiCompatible: OpenAICompatibleProviderConfig;
+    mock?: { enabled: boolean };
   };
   hardware: {
     maxVramUsageRatio: number;

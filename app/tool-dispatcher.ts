@@ -25,6 +25,7 @@ import {
   executeToolSearch,
   executeToolsAvailable,
   type McpToolSchema,
+  type ToolCatalogItem,
 } from "./tool-discovery.ts";
 import { lspService } from "./lsp-service.ts";
 import { performWebSearch, formatSearchResults } from "./web-search.ts";
@@ -432,9 +433,60 @@ export const BUILTIN_TOOLS: OpenAI.Chat.Completions.ChatCompletionFunctionTool[]
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "WebSearch",
+      description: "Search the web and return the top results with titles, URLs and snippets.",
+      parameters: {
+        type: "object",
+        required: ["query"],
+        properties: {
+          query: { type: "string", description: "Search query." },
+        },
+      },
+    },
+  },
+  ...(["LSP_Definition", "LSP_References", "LSP_Hover"] as const).map((name) => ({
+    type: "function" as const,
+    function: {
+      name,
+      description: {
+        LSP_Definition: "Go to the definition of a symbol (language server, with static fallback).",
+        LSP_References: "Find all references to a symbol across the workspace.",
+        LSP_Hover: "Show type signature and documentation for a symbol.",
+      }[name],
+      parameters: {
+        type: "object",
+        required: ["file_path"],
+        properties: {
+          file_path: { type: "string", description: "File containing the symbol." },
+          symbol: { type: "string", description: "Symbol name (used when line/character are unknown)." },
+          line: { type: "number", description: "1-based line number." },
+          character: { type: "number", description: "1-based column." },
+        },
+      },
+    },
+  })),
+  {
+    type: "function",
+    function: {
+      name: "LSP_DocumentSymbols",
+      description: "List the functions, classes and types declared in a file.",
+      parameters: {
+        type: "object",
+        required: ["file_path"],
+        properties: {
+          file_path: { type: "string", description: "File to outline." },
+        },
+      },
+    },
+  },
+  ...DB_TOOLS,
 ];
 
-BUILTIN_TOOLS.push(...DB_TOOLS);
+const BASH_TIMEOUT_MS = Number.parseInt(process.env.AGENT_BASH_TIMEOUT_MS ?? "", 10) || 120_000;
+const READ_MAX_BYTES = 512 * 1024;
 
 // Initialize tool catalog with core and specialized tools
 export function setupToolRegistry(mcpTools: McpToolSchema[] = []) {
@@ -451,7 +503,7 @@ export function setupToolRegistry(mcpTools: McpToolSchema[] = []) {
   for (const tool of BUILTIN_TOOLS) {
     if (tool.type !== "function" || !("function" in tool)) continue;
     const name = tool.function.name;
-    let category: any = "specialized";
+    let category: ToolCatalogItem["category"] = "specialized";
     if (["Read", "Write", "Edit", "Tree", "Find", "Grep"].includes(name))
       category = "filesystem";
     else if (["ExtractSymbols", "SummarizeFile", "ContextExtract", "SummarizeDiff"].includes(name))
@@ -479,6 +531,14 @@ export function setupToolRegistry(mcpTools: McpToolSchema[] = []) {
   }
 }
 
+// Argument keys that best describe what an MCP call acts on, in priority order
+const MCP_TARGET_KEYS = ["query", "sql", "path", "file_path", "dir", "url", "table_name", "name", "code", "prompt", "location", "keyword"];
+
+function mcpArgPreview(args: any): string {
+  const v = MCP_TARGET_KEYS.map((k) => args?.[k]).find((x) => typeof x === "string" && x);
+  return v ? String(v).trim().replace(/\s+/g, " ").slice(0, 45) : "";
+}
+
 // Format human-readable tool execution summary
 export function formatToolSummary(
   toolName: string,
@@ -491,10 +551,6 @@ export function formatToolSummary(
       return `📖 Reading  ${filePath}`;
     case "Write":
       return `📝 Writing  ${filePath}`;
-    case "Delete":
-    case "DeleteFile":
-    case "RemoveFile":
-      return `🗑️ Deleting ${filePath}`;
     case "Edit":
       return `✏️ Editing  ${filePath}`;
     case "Glob":
@@ -556,26 +612,11 @@ export function formatToolSummary(
       return `🧮 Calculating: "${args.expression ?? args.query ?? ""}"`;
     case "Weather":
     case "get_weather":
-      return `🌤️ Fetching Weather: ${args.location ?? "Chennai"}`;
+      return `🌤️ Fetching Weather: ${args.location ?? "current location"}`;
     default:
       if (mcpMatch) {
-        if (mcpMatch.serverId === "tools") {
-          if (mcpMatch.localName === "get_time") return `⏱️ MCP: Get current time`;
-          if (mcpMatch.localName === "list_files") return `📁 MCP: List files in ${args.dir ?? "."}`;
-          if (mcpMatch.localName === "http_ping") return `🌐 MCP: Ping ${args.url ?? ""}`;
-          if (mcpMatch.localName === "get_weather") return `🌤️ MCP: Weather for ${args.location ?? ""}`;
-        }
-        if (mcpMatch.serverId === "postgres") {
-          if (mcpMatch.localName === "list_tables") return `📊 PostgreSQL: Listing tables`;
-          if (mcpMatch.localName === "describe_table") return `📋 PostgreSQL: Describing table ${args.table_name ?? ""}`;
-          if (mcpMatch.localName === "get_database_schema") return `🗄️ PostgreSQL: Inspecting DB schema`;
-          if (mcpMatch.localName === "read_query") return `🔍 PostgreSQL Query: "${String(args.query ?? "").slice(0, 45).replace(/\s+/g, " ")}"`;
-          if (mcpMatch.localName === "preview_table") return `👁️ Database: Previewing table ${args.table_name ?? ""} (${args.limit ?? 3} rows)`;
-          if (mcpMatch.localName === "get_table_relationships") return `🔗 Database: Inspecting relationships ${args.table_name ? `for ${args.table_name}` : `(all tables)`}`;
-          if (mcpMatch.localName === "search_columns") return `🔎 Database: Searching columns matching "${args.keyword ?? ""}"`;
-          if (mcpMatch.localName === "explain_query") return `⚡ Database: Explaining query "${String(args.query ?? "").slice(0, 40).replace(/\s+/g, " ")}"`;
-        }
-        return `🔌 MCP [${mcpMatch.serverId}]: ${mcpMatch.localName}`;
+        const preview = mcpArgPreview(args);
+        return `🔌 MCP [${mcpMatch.serverId}]: ${mcpMatch.localName}${preview ? ` "${preview}"` : ""}`;
       }
       return `⚡ Running: ${args.command ?? ""}`;
   }
@@ -589,10 +630,6 @@ export function extractToolTarget(
   mcpMatch?: { serverId: string; localName: string } | null,
 ): string {
   switch (toolName) {
-    case "Delete":
-    case "DeleteFile":
-    case "RemoveFile":
-      return filePath;
     case "Bash":
       return String(args.command ?? "");
     case "WebSearch":
@@ -627,25 +664,16 @@ export function extractToolTarget(
       return String(args.expression ?? args.query ?? "math");
     case "Weather":
     case "get_weather":
-      return String(args.location ?? "Chennai");
+      return String(args.location ?? "weather");
     default:
       if (isDbTool(toolName)) {
         return String(args.table_name || args.query || args.keyword || args.schema || "database");
       }
       if (toolName.startsWith("LSP_")) return String(args.symbol ?? filePath);
       if (mcpMatch) {
-        if (mcpMatch.serverId === "tools") {
-          if (mcpMatch.localName === "get_weather") return String(args.location ?? "weather");
-          if (mcpMatch.localName === "http_ping") return String(args.url ?? "ping");
-          if (mcpMatch.localName === "list_files") return String(args.dir ?? ".");
-          if (mcpMatch.localName === "get_time") return "time";
-        }
-        if (mcpMatch.serverId === "postgres") {
-          if (mcpMatch.localName === "read_query" || mcpMatch.localName === "explain_query") return String(args.query ?? "");
-          if (mcpMatch.localName === "describe_table" || mcpMatch.localName === "preview_table") return String(args.table_name ?? "");
-          if (mcpMatch.localName === "get_table_relationships") return String(args.table_name ?? "all");
-          if (mcpMatch.localName === "search_columns") return String(args.keyword ?? "");
-        }
+        // Target = most meaningful argument, so permission patterns can match e.g. SQL text or a path
+        const primary = MCP_TARGET_KEYS.map((k) => args?.[k]).find((v) => typeof v === "string" && v);
+        if (primary) return String(primary);
         return mcpMatch.localName;
       }
       return filePath;
@@ -724,10 +752,11 @@ export function executeCalculate(rawExpression: string): string {
 
 // Live Weather Lookup (wttr.in with j1 json and summary formatting)
 export async function executeWeather(
-  location: string = "Chennai",
+  location: string = "",
   format: string = "detailed",
 ): Promise<string> {
-  const loc = String(location ?? "Chennai").trim();
+  // Empty location lets wttr.in geolocate by IP
+  const loc = String(location ?? "").trim();
   try {
     const encoded = encodeURIComponent(loc);
     if (format === "detailed") {
@@ -765,8 +794,47 @@ export async function executeWeather(
   }
 }
 
-// Central Tool Dispatcher & Execution Engine
+// Run a shell command with a timeout and bounded output; stdout and stderr are both returned
+function runShellCommand(cmd: string): Promise<string> {
+  return new Promise((resolve) => {
+    exec(
+      cmd,
+      {
+        cwd: process.cwd(),
+        timeout: BASH_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        shell: process.platform === "win32" ? "powershell.exe" : undefined,
+      },
+      (err, stdout, stderr) => {
+        const out = String(stdout ?? "").trim();
+        const errOut = String(stderr ?? "").trim();
+        if (err) {
+          const reason = err.killed ? `timed out after ${BASH_TIMEOUT_MS / 1000}s` : `exit code ${err.code ?? "?"}`;
+          resolve(`Error: command failed (${reason})\n${[errOut || err.message, out].filter(Boolean).join("\n")}`);
+        } else {
+          resolve([out, errOut].filter(Boolean).join("\n") || "Command executed successfully.");
+        }
+      },
+    );
+  });
+}
+
+// Central Tool Dispatcher & Execution Engine (never throws: failures become "Error: ..." results)
 export async function executeTool(
+  toolName: string,
+  args: any,
+  filePath: string,
+  ctx: ToolExecutionContext,
+): Promise<ToolExecutionOutput> {
+  try {
+    return await dispatchTool(toolName, args, filePath, ctx);
+  } catch (e: any) {
+    return { result: `Error: ${toolName} failed: ${e?.message ?? e}` };
+  }
+}
+
+async function dispatchTool(
   toolName: string,
   args: any,
   filePath: string,
@@ -783,10 +851,30 @@ export async function executeTool(
 
   switch (toolName) {
     case "Read": {
-      result = fs.existsSync(filePath)
-        ? fs.readFileSync(filePath, "utf-8")
-        : `Error: file not found: ${filePath}`;
-      if (!result.startsWith("Error:")) actionSummary = `Read ${filePath}`;
+      if (!filePath || !fs.existsSync(filePath)) {
+        result = `Error: file not found: ${filePath}`;
+        break;
+      }
+      const stat = fs.statSync(filePath);
+      if (stat.isDirectory()) {
+        result = `Error: ${filePath} is a directory. Use Tree or Find to list its contents.`;
+        break;
+      }
+      if (stat.size > READ_MAX_BYTES) {
+        const fd = fs.openSync(filePath, "r");
+        try {
+          const buf = Buffer.alloc(READ_MAX_BYTES);
+          const n = fs.readSync(fd, buf, 0, READ_MAX_BYTES, 0);
+          result =
+            buf.subarray(0, n).toString("utf-8") +
+            `\n... [File is ${Math.round(stat.size / 1024)} KB; showing first ${READ_MAX_BYTES / 1024} KB. Use ContextExtract or Grep for specific sections.]`;
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        result = fs.readFileSync(filePath, "utf-8");
+      }
+      actionSummary = `Read ${filePath}`;
       break;
     }
     case "Write": {
@@ -798,22 +886,6 @@ export async function executeTool(
         actionSummary = `Wrote ${filePath}`;
       } catch (e: any) {
         result = `Error writing ${filePath}: ${e.message}`;
-      }
-      break;
-    }
-    case "Delete":
-    case "DeleteFile":
-    case "RemoveFile": {
-      try {
-        if (!fs.existsSync(filePath)) {
-          result = `File not found: ${filePath}`;
-        } else {
-          fs.unlinkSync(filePath);
-          result = `Deleted: ${filePath}`;
-          actionSummary = `Deleted ${filePath}`;
-        }
-      } catch (e: any) {
-        result = `Error deleting ${filePath}: ${e.message}`;
       }
       break;
     }
@@ -937,21 +1009,8 @@ export async function executeTool(
           .replace(/\bls\s+-la\b/g, "Get-ChildItem -Force")
           .replace(/\bls\s+-l\b/g, "Get-ChildItem");
       }
-      try {
-        result = await new Promise<string>((resolve) => {
-          exec(
-            cmdStr,
-            { shell: process.platform === "win32" ? "powershell.exe" : undefined },
-            (err, stdout, stderr) => {
-              if (err) resolve(`Error: ${stderr || err.message}`);
-              else resolve(stdout.trim() || "Command executed successfully.");
-            },
-          );
-        });
-        actionSummary = `Ran: ${command}`;
-      } catch (e: any) {
-        result = `Error: ${e.message}`;
-      }
+      result = await runShellCommand(cmdStr);
+      if (!result.startsWith("Error:")) actionSummary = `Ran: ${cmdStr}`;
       break;
     }
     case "WebSearch": {
@@ -974,7 +1033,7 @@ export async function executeTool(
     }
     case "Weather":
     case "get_weather": {
-      const loc = String(args.location ?? "Chennai");
+      const loc = String(args.location ?? "");
       result = await executeWeather(loc, args.format ?? "detailed");
       actionSummary = `Weather: ${loc}`;
       break;

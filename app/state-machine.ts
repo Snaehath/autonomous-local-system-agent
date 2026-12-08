@@ -24,14 +24,16 @@ export type StateTransitionCallback = (
   context?: Record<string, any>,
 ) => void;
 
-// Explicit State Machine defining allowed transitions
+const MAX_HISTORY = 500;
+
+// Explicit State Machine defining allowed transitions (IDLE is reachable from any active state: cancellation)
 const ALLOWED_TRANSITIONS: Record<AgentState, AgentState[]> = {
   IDLE: ["UNDERSTANDING", "FAILED"],
   UNDERSTANDING: ["PLANNING", "EXECUTING", "WAITING", "FAILED", "IDLE"],
   PLANNING: ["EXECUTING", "VERIFYING", "WAITING", "COMPLETED", "FAILED", "IDLE"],
-  EXECUTING: ["VERIFYING", "PLANNING", "WAITING", "COMPLETED", "FAILED"],
+  EXECUTING: ["VERIFYING", "PLANNING", "WAITING", "COMPLETED", "FAILED", "IDLE"],
   VERIFYING: ["PLANNING", "EXECUTING", "COMPLETED", "FAILED", "IDLE"],
-  WAITING: ["EXECUTING", "PLANNING", "COMPLETED", "FAILED"],
+  WAITING: ["EXECUTING", "PLANNING", "COMPLETED", "FAILED", "IDLE"],
   COMPLETED: ["IDLE", "UNDERSTANDING"],
   FAILED: ["IDLE", "UNDERSTANDING"],
 };
@@ -112,6 +114,7 @@ export class AgentStateMachine {
       context,
     };
     this.history.push(record);
+    if (this.history.length > MAX_HISTORY) this.history.splice(0, this.history.length - MAX_HISTORY);
 
     // Update state
     this.currentState = nextState;

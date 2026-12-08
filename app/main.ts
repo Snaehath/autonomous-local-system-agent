@@ -1,5 +1,6 @@
+#!/usr/bin/env bun
 import path from "node:path";
-import { runAgentMode } from "./agent.ts";
+import { runAgentMode, closeMcpClients } from "./agent.ts";
 import {
   createNewSessionPath,
   deleteSessionById,
@@ -206,7 +207,7 @@ async function main() {
       console.log(`• ${m.displayName}${badge}`);
       console.log(`  ID: ${m.id} | Aliases: ${m.aliases.join(", ")}`);
       console.log(`  Provider: ${m.provider} | Parameter Size: ${m.parameterSize || "Unknown"}`);
-      const caps = Object.entries(m.capabilities).filter(([_, v]) => v).map(([k]) => k).join(" · ");
+      const caps = Object.entries(m.capabilities).filter(([_, v]) => v === true).map(([k]) => k).join(" · ");
       console.log(`  Capabilities: ${caps}\n`);
     }
     console.log("Switch model with: -m <alias> or in REPL with /model <alias>");
@@ -349,4 +350,10 @@ async function main() {
   }
 }
 
-main();
+main()
+  .catch((err: any) => {
+    process.stderr.write(colors.red(`❌ ${err?.message ?? err}
+`));
+    process.exitCode = 1;
+  })
+  .finally(() => closeMcpClients());

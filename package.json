@@ -1,7 +1,10 @@
 {
-  "name": "@codecrafters/claude-code",
-  "description": "Build your own Claude Code challenge, from CodeCrafters",
+  "name": "local-agent-harness",
+  "description": "Local-first autonomous coding agent harness for Ollama models: tools, MCP, permissions, guardrails",
   "type": "module",
+  "bin": {
+    "ai-agent": "app/main.ts"
+  },
   "scripts": {
     "dev": "bun run app/main.ts",
     "test": "bun test",

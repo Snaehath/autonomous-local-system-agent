@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { SESSION_DIR, ensureSessionDir } from "./session.ts";
+import { getConfig } from "../src/config/loader.ts";
 
 // Constants
 export const TELEMETRY_DIR = path.resolve(process.cwd(), ".agents", "telemetry");
-export const OLLAMA_HOST = process.env.OLLAMA_HOST || "http://localhost:11434";
 
 // Types
 export type ModelContextStats = {
@@ -53,61 +53,48 @@ export type SessionTelemetrySummary = {
 // In-memory cache for queried model metadata
 const modelContextCache = new Map<string, ModelContextStats>();
 
-// Dynamically query Ollama /api/show for model's true architectural context length & configured num_ctx
+// Default context window requested from Ollama when neither OLLAMA_NUM_CTX nor the Modelfile set one.
+// Kept modest so the KV cache stays in VRAM on small GPUs; raise with OLLAMA_NUM_CTX.
+const DEFAULT_NUM_CTX = 16384;
+
+// Query Ollama /api/show for the model's architectural context length and the num_ctx to request
 export async function fetchModelContextStats(
   modelName: string,
 ): Promise<ModelContextStats> {
-  if (modelContextCache.has(modelName)) {
-    return modelContextCache.get(modelName)!;
-  }
+  const cached = modelContextCache.get(modelName);
+  if (cached) return cached;
 
-  // Fallback defaults if Ollama unreachable
+  const envNumCtx = Number.parseInt(process.env.OLLAMA_NUM_CTX ?? "", 10) || 0;
   let modelContextLength = 32768;
-  let configuredContextLength = process.env.OLLAMA_NUM_CTX
-    ? parseInt(process.env.OLLAMA_NUM_CTX, 10)
-    : 32768;
+  let modelfileNumCtx = 0;
 
   try {
-    const res = await fetch(`${OLLAMA_HOST}/api/show`, {
+    const res = await fetch(`${getConfig().providers.ollama.baseUrl}/api/show`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: modelName }),
+      signal: AbortSignal.timeout(5000),
     });
 
     if (res.ok) {
       const data: any = await res.json();
-
-      // 1. Extract architectural context length from model_info
-      if (data.model_info && typeof data.model_info === "object") {
-        for (const [key, val] of Object.entries(data.model_info)) {
-          if (key.endsWith(".context_length") && typeof val === "number") {
-            modelContextLength = val;
-            break;
-          }
+      for (const [key, val] of Object.entries(data.model_info ?? {})) {
+        if (key.endsWith(".context_length") && typeof val === "number") {
+          modelContextLength = val;
+          break;
         }
       }
-
-      // 2. Determine configured num_ctx (upgrade legacy 2048/4096 defaults to at least 16384)
-      const envNumCtx = process.env.OLLAMA_NUM_CTX ? parseInt(process.env.OLLAMA_NUM_CTX, 10) : null;
-      if (envNumCtx) {
-        configuredContextLength = envNumCtx;
-      } else if (typeof data.parameters === "string") {
-        const numCtxMatch = data.parameters.match(/num_ctx\s+(\d+)/i);
-        const modelfileCtx = numCtxMatch ? parseInt(numCtxMatch[1], 10) : 0;
-        // Upgrade legacy low defaults (<= 4096) to at least 16384 for agentic tool use
-        configuredContextLength = Math.max(modelfileCtx, 16384);
-        configuredContextLength = Math.min(configuredContextLength, modelContextLength || 65536);
-      } else {
-        configuredContextLength = Math.min(Math.max(modelContextLength, 16384), 65536);
-      }
+      const m = typeof data.parameters === "string" ? data.parameters.match(/num_ctx\s+(\d+)/i) : null;
+      modelfileNumCtx = m ? Number.parseInt(m[1], 10) : 0;
     }
   } catch {
-    // Graceful fallback to default
+    // Ollama unreachable or non-Ollama model: fall back to defaults
   }
 
+  const requested = envNumCtx || Math.max(modelfileNumCtx, DEFAULT_NUM_CTX);
   const result: ModelContextStats = {
     modelContextLength,
-    configuredContextLength,
+    configuredContextLength: Math.min(requested, modelContextLength),
   };
 
   modelContextCache.set(modelName, result);
@@ -307,8 +294,6 @@ export function formatTelemetryBox(summary: SessionTelemetrySummary): string {
   const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
   const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
   const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
-  const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
-  const green = (s: string) => `\x1b[32m${s}\x1b[0m`;
 
   const INNER_WIDTH = 44;
 

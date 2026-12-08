@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { execSync } from "node:child_process";
 import { getModelRuntime } from "../src/runtime/model-runtime.ts";
 import { loadPermissionConfig } from "./permissions.ts";
@@ -39,7 +38,6 @@ export function inspectProject(projectRoot: string = process.cwd()): string {
           ...(pkg.peerDependencies || {}),
         }
       : {};
-    const depKeys = Object.keys(allDeps);
 
     // Primary Languages
     const languages: string[] = [];

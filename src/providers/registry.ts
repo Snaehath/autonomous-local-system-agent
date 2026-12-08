@@ -41,8 +41,10 @@ export class ProviderRegistry {
       );
     }
 
-    // Always register mock provider for offline or testing mode
-    registry.register(new MockProvider());
+    // Offline mock provider: opt-in only (AGENT_PROVIDER=mock), never mixed into real routing
+    if (config.providers.mock?.enabled) {
+      registry.register(new MockProvider());
+    }
 
     return registry;
   }

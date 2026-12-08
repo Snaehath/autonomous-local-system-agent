@@ -1,11 +1,6 @@
 import type { LLMProvider } from "../providers/types.ts";
 import type { ModelMetadata } from "./types.ts";
-import {
-  normalizeOllamaModel,
-  generateModelAliases,
-  detectCapabilities,
-  estimateVramMb,
-} from "./discovery/ollama.ts";
+import { normalizeModel } from "./discovery/ollama.ts";
 
 export class ModelRegistry {
   private models: Map<string, ModelMetadata> = new Map();
@@ -25,41 +20,21 @@ export class ModelRegistry {
 
     for (const provider of providers) {
       try {
-        const available = await provider.isAvailable();
-        if (!available) continue;
+        if (!(await provider.isAvailable())) continue;
 
         const rawList = await provider.listRawModels();
         for (const raw of rawList) {
-          let inspectData: Record<string, any> | undefined;
-          if (provider.inspectModel) {
-            inspectData = await provider.inspectModel(raw.id);
-          }
+          // Earlier providers win: never let a second endpoint overwrite richer local metadata
+          if (this.models.has(raw.id)) continue;
 
-          const metadata: ModelMetadata =
-            provider.id === "ollama"
-              ? normalizeOllamaModel(raw, inspectData)
-              : (() => {
-                  const caps = detectCapabilities(raw.id, inspectData);
-                  const memMb = estimateVramMb(raw.parameterSize, raw.quantization);
-                  const curatedRoles: Array<"coding" | "reasoning" | "agent" | "general" | "vision"> = ["general"];
-                  if (caps.reasoning || caps.thinking) curatedRoles.push("reasoning");
-                  if (caps.vision) curatedRoles.push("vision");
-                  if (/granite|qwen|fable|mistral|code|coding/i.test(raw.id)) curatedRoles.push("coding", "agent");
+          // Only inspect when the listing lacks an authoritative capability list
+          const inspectData =
+            !raw.capabilities && provider.inspectModel ? await provider.inspectModel(raw.id) : undefined;
 
-                  return {
-                    id: raw.id,
-                    displayName: raw.name || raw.id,
-                    provider: provider.id as any,
-                    parameterSize: raw.parameterSize || "Unknown",
-                    quantization: raw.quantization || "Unknown",
-                    vramEstimatedMb: memMb,
-                    estimatedMemoryMb: memMb,
-                    memoryEstimateSource: "heuristic" as const,
-                    capabilities: caps,
-                    curatedRoles,
-                    aliases: generateModelAliases(raw.id),
-                  };
-                })();
+          const metadata = normalizeModel(provider.id as ModelMetadata["provider"], raw, inspectData);
+
+          // Skip embedding-only / non-chat models: they cannot drive the agent loop
+          if (!metadata.capabilities.text) continue;
 
           this.register(metadata);
         }

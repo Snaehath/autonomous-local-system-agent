@@ -6,7 +6,6 @@ import {
   uriToPath,
   getSymbolKindName,
   type LspLocation,
-  type LspSymbol,
 } from "./lsp-client.ts";
 
 // Constants
@@ -82,13 +81,17 @@ export function extractStaticDocumentSymbols(filePath: string): SymbolOutlineIte
   return symbols;
 }
 
+// Escape a user/model-supplied symbol so it can be embedded in a RegExp
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // Fallback Symbol Definition Locator across Workspace
 export function findStaticDefinition(
   symbol: string,
   searchRoot: string = process.cwd(),
 ): DefinitionResult | null {
-  const cleanSymbol = symbol.trim();
-  const searchDirs = ["app", "src", "lib", "."];
+  const cleanSymbol = escapeRegExp(symbol.trim());
 
   const defPatterns = [
     new RegExp(`(?:export\\s+)?(?:async\\s+)?function\\s+${cleanSymbol}\\b`),
@@ -140,7 +143,7 @@ export function findStaticReferences(
   symbol: string,
   searchRoot: string = process.cwd(),
 ): ReferenceResult[] {
-  const cleanSymbol = symbol.trim();
+  const cleanSymbol = escapeRegExp(symbol.trim());
   const wordRegex = new RegExp(`\\b${cleanSymbol}\\b`);
   const refs: ReferenceResult[] = [];
 

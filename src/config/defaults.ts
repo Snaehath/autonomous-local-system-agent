@@ -20,6 +20,9 @@ export const DEFAULT_CONFIG: AppConfig = {
       apiKey: "",
       enabled: true,
     },
+    mock: {
+      enabled: false,
+    },
   },
   hardware: {
     maxVramUsageRatio: 0.85,

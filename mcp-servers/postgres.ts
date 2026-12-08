@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
 import * as readline from "node:readline";
 import { dbManager, CONNECTIONS_CONFIG_PATH } from "../app/connectors/db-manager.ts";
 import type { DatabaseAdapter } from "../app/connectors/types.ts";

@@ -7,6 +7,8 @@ export interface ProviderModelListing {
   quantization?: string;
   family?: string;
   contextLength?: number;
+  // Authoritative capability list when the provider reports one (Ollama: completion, tools, vision, thinking, embedding)
+  capabilities?: string[];
   rawDetails?: Record<string, any>;
 }
 

@@ -11,6 +11,9 @@ export interface ModelCapabilities {
 // Memory source classification
 export type MemoryEstimateSource = "provider" | "heuristic" | "measured" | "unknown";
 
+// Routing roles used to rank candidates
+export type ModelRole = "coding" | "reasoning" | "agent" | "general" | "vision";
+
 // Normalized model metadata
 export interface ModelMetadata {
   id: string;
@@ -22,7 +25,7 @@ export interface ModelMetadata {
   estimatedMemoryMb?: number;
   memoryEstimateSource?: MemoryEstimateSource;
   capabilities: ModelCapabilities;
-  curatedRoles?: Array<"coding" | "reasoning" | "agent" | "general" | "vision">;
+  curatedRoles?: ModelRole[];
   aliases: string[];
 }
 

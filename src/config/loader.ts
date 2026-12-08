@@ -29,16 +29,22 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
   const envModel = process.env.MODEL_SELECTION || process.env.MODEL;
   const { strategy, pinnedId } = parseModelSelection(envModel);
 
-  const ollamaBaseUrl =
-    process.env.OLLAMA_BASE_URL ||
-    (process.env.OPENROUTER_BASE_URL?.includes("11434")
-      ? process.env.OPENROUTER_BASE_URL.replace(/\/v1\/?$/, "")
-      : DEFAULT_CONFIG.providers.ollama.baseUrl);
+  // Legacy setups pointed OPENROUTER_BASE_URL at Ollama's /v1 endpoint; treat that as the Ollama host.
+  const legacyBaseUrl = process.env.OPENROUTER_BASE_URL;
+  const legacyPointsAtOllama = Boolean(legacyBaseUrl && /:11434(\/|$)/.test(legacyBaseUrl));
 
-  const openrouterBaseUrl =
-    process.env.OPENROUTER_BASE_URL || DEFAULT_CONFIG.providers.openaiCompatible.baseUrl;
-  const openrouterApiKey =
-    process.env.OPENROUTER_API_KEY ?? "";
+  const ollamaBaseUrl = (
+    process.env.OLLAMA_BASE_URL ||
+    (legacyPointsAtOllama ? legacyBaseUrl!.replace(/\/v1\/?$/, "") : DEFAULT_CONFIG.providers.ollama.baseUrl)
+  ).replace(/\/+$/, "");
+
+  // Optional cloud / remote OpenAI-compatible endpoint (OpenRouter, LM Studio, vLLM, llama.cpp server...)
+  const openaiBaseUrl =
+    process.env.OPENAI_COMPAT_BASE_URL ||
+    (legacyPointsAtOllama ? "" : legacyBaseUrl) ||
+    DEFAULT_CONFIG.providers.openaiCompatible.baseUrl;
+  const openaiApiKey =
+    process.env.OPENAI_COMPAT_API_KEY ?? (legacyPointsAtOllama ? "" : process.env.OPENROUTER_API_KEY) ?? "";
 
   const config: AppConfig = {
     runtime: {
@@ -54,9 +60,12 @@ export function loadConfig(overrides?: Partial<AppConfig>): AppConfig {
         timeoutMs: overrides?.providers?.ollama?.timeoutMs ?? DEFAULT_CONFIG.providers.ollama.timeoutMs,
       },
       openaiCompatible: {
-        baseUrl: overrides?.providers?.openaiCompatible?.baseUrl ?? openrouterBaseUrl,
-        apiKey: overrides?.providers?.openaiCompatible?.apiKey ?? openrouterApiKey,
+        baseUrl: overrides?.providers?.openaiCompatible?.baseUrl ?? openaiBaseUrl,
+        apiKey: overrides?.providers?.openaiCompatible?.apiKey ?? openaiApiKey,
         enabled: overrides?.providers?.openaiCompatible?.enabled ?? true,
+      },
+      mock: {
+        enabled: overrides?.providers?.mock?.enabled ?? process.env.AGENT_PROVIDER === "mock",
       },
     },
     hardware: {

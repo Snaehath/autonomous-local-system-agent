@@ -36,16 +36,18 @@ export async function runServerMode() {
     terminal: false,
   });
 
-  const send = (obj: JsonRpcResponse) =>
-    process.stdout.write(JSON.stringify(obj) + "\n");
+  // stdout is the JSON-RPC channel. Keep a private writer for protocol frames and send every
+  // other stdout write (hooks, banners, progress UI from any module) to stderr.
+  const writeFrame = process.stdout.write.bind(process.stdout);
+  process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
+
+  const send = (obj: JsonRpcResponse) => writeFrame(JSON.stringify(obj) + "\n");
 
   const sendNotification = (method: string, params: any) =>
-    process.stdout.write(
-      JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n",
-    );
+    writeFrame(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
 
   // Subscribe to all AgentEvents and stream to IDE / Web UI clients
-  const unsubscribe = eventBus.onAny((event: AgentEvent) => {
+  eventBus.onAny((event: AgentEvent) => {
     sendNotification("agent/event", event);
   });
 
@@ -126,15 +128,8 @@ export async function runServerMode() {
 
       case "session/prompt": {
         const userPrompt: string = req.params?.prompt ?? "";
-        const notifyTool = (toolName: string, summary: string) => {
-          process.stdout.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              method: "session/tool_call",
-              params: { tool: toolName, summary },
-            }) + "\n",
-          );
-        };
+        const notifyTool = (toolName: string, summary: string) =>
+          sendNotification("session/tool_call", { tool: toolName, summary });
         try {
           const result = await runAgentMode(
             userPrompt,

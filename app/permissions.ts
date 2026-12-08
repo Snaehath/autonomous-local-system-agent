@@ -37,9 +37,6 @@ export const DEFAULT_PERMISSIONS: PermissionConfig = {
 
     // Ask on writing to critical directories
     { tool: "Write", pattern: "**/package.json", action: "ask", description: "Confirm package changes" },
-    { tool: "Delete", pattern: "**/package.json", action: "ask", description: "Confirm package changes" },
-    { tool: "Delete", pattern: "**/.env*", action: "deny", description: "Protect environment secrets" },
-    { tool: "Delete", pattern: "**/.git/**", action: "deny", description: "Protect git internals" },
 
     // Allow safe tools by default
     { tool: "Read", action: "allow" },
@@ -48,7 +45,6 @@ export const DEFAULT_PERMISSIONS: PermissionConfig = {
     { tool: "Weather", action: "allow" },
     { tool: "Bash", action: "allow" },
     { tool: "Write", action: "allow" },
-    { tool: "Delete", action: "allow" },
   ],
 };
 
@@ -176,7 +172,6 @@ export async function promptUserPermission(
   const boldGreen = (s: string) => `\x1b[1;32m${s}\x1b[0m`;
   const boldRed = (s: string) => `\x1b[1;31m${s}\x1b[0m`;
   const gray = (s: string) => `\x1b[90m${s}\x1b[0m`;
-  const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
   const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
 
   const options = [

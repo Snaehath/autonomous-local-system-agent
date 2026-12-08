@@ -1,5 +1,4 @@
 import path from "node:path";
-import os from "node:os";
 
 // Patterns for dangerous or destructive shell commands
 const DANGEROUS_COMMAND_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
@@ -58,6 +57,10 @@ const SECRET_PATTERNS: RegExp[] = [
   /-----BEGIN\s+(?:RSA|OPENSSH|EC|DSA)?\s*PRIVATE\s+KEY-----[\s\S]*?-----END\s+(?:RSA|OPENSSH|EC|DSA)?\s*PRIVATE\s+KEY-----/g,
 ];
 
+// scheme://user:password@host  →  keeps scheme and user, masks the password
+const CONNECTION_STRING_PASSWORD =
+  /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?):\/\/[^:\s/@]+:)[^@\s]+@/gi;
+
 // Check if a file path is safe to access
 export function validatePathSafety(filePath: string): {
   safe: boolean;
@@ -114,10 +117,15 @@ export function sanitizeSecrets(text: string): string {
     sanitized = sanitized.replace(pat, "[REDACTED_SECRET]");
   }
 
-  // Also redact current OPENROUTER_API_KEY if present in text
-  const currentKey = process.env.OPENROUTER_API_KEY;
-  if (currentKey && currentKey.length > 8) {
-    sanitized = sanitized.replaceAll(currentKey, "[REDACTED_API_KEY]");
+  // Mask passwords embedded in database / broker connection strings
+  sanitized = sanitized.replace(CONNECTION_STRING_PASSWORD, "$1[REDACTED]@");
+
+  // Redact configured provider API keys if they appear verbatim
+  for (const envKey of ["OPENAI_COMPAT_API_KEY", "OPENROUTER_API_KEY"]) {
+    const currentKey = process.env[envKey];
+    if (currentKey && currentKey.length > 8) {
+      sanitized = sanitized.replaceAll(currentKey, "[REDACTED_API_KEY]");
+    }
   }
 
   return sanitized;
