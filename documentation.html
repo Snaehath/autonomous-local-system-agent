@@ -213,7 +213,7 @@ cp .env.example .env</code></pre>
       You'll see the tools it uses (<code>[Read] 📖 Reading …</code>) and then the answer.</li>
     <li><b>Start the interactive terminal.</b>
 <pre><code>bun app/main.ts</code></pre>
-      Type a request, or <code>/help</code> for commands. Exit with <code>/exit</code>. Ctrl-C cancels a running answer, or exits when idle.</li>
+      Type a request, or <code>/help</code> for commands. Tab completes commands, model names and paths; ↑/↓ recalls earlier prompts. Ctrl-C cancels a running answer; press it twice on an empty line (or Ctrl-D, or <code>/exit</code>) to quit.</li>
   </ol>
   <div class="callout tip"><strong>Next step</strong>Follow the <a href="#first-session">first-session tutorial</a>, or jump to a <a href="#choose-model">how-to guide</a>.</div>
 </section>
@@ -534,15 +534,15 @@ OPENAI_COMPAT_API_KEY=sk-or-...</code></pre>
   <h2>REPL slash commands</h2>
   <table>
     <tr><th>Command</th><th>Description</th></tr>
-    <tr><td><code>/help</code></td><td>Show all commands, including your custom ones.</td></tr>
+    <tr><td><code>/help [command]</code></td><td>Show all commands (including your custom ones), or details and aliases for one. A mistyped command suggests the closest match.</td></tr>
     <tr><td><code>/models [--refresh]</code></td><td>List models with capabilities and estimated VRAM.</td></tr>
     <tr><td><code>/model [alias|auto|status|why]</code></td><td>Show, switch, or explain the active model.</td></tr>
-    <tr><td><code>/thinking [off|low|medium|high]</code></td><td>Set reasoning effort.</td></tr>
+    <tr><td><code>/thinking [off|low|medium|high|default]</code></td><td>Set reasoning effort; <code>default</code> lets the model decide.</td></tr>
     <tr><td><code>/image &lt;path&gt; [prompt]</code></td><td>Ask about an image.</td></tr>
-    <tr><td><code>/paste</code> or <code>"""</code></td><td>Multi-line input; finish with <code>"""</code> or <code>/end</code>.</td></tr>
+    <tr><td><code>/paste</code> or <code>"""</code></td><td>Multi-line input; finish with <code>"""</code> or <code>/end</code>. A line ending in <code>\</code> continues on the next line, and pasting several lines submits them as one prompt.</td></tr>
     <tr><td><code>/compact</code></td><td>Summarize the conversation to free context. Runs automatically at 92% full.</td></tr>
     <tr><td><code>/history</code></td><td>Show recent messages.</td></tr>
-    <tr><td><code>/clear</code>, <code>/new</code></td><td>Start a fresh session.</td></tr>
+    <tr><td><code>/clear</code>, <code>/new</code></td><td>Start a fresh session and clear the screen.</td></tr>
     <tr><td><code>/sessions</code>, <code>/resume &lt;id&gt;</code></td><td>List or resume saved sessions.</td></tr>
     <tr><td><code>/instruct &lt;file&gt;</code></td><td>Run a prompt from a file.</td></tr>
     <tr><td><code>/persona [name]</code></td><td>Switch persona.</td></tr>
@@ -553,8 +553,17 @@ OPENAI_COMPAT_API_KEY=sk-or-...</code></pre>
     <tr><td><code>/state</code></td><td>Agent lifecycle state and transition history.</td></tr>
     <tr><td><code>/eval</code></td><td>Score the last response for quality and safety.</td></tr>
     <tr><td><code>/entropy</code>, <code>/gc</code></td><td>Scan the project for dead code, unused dependencies and stale env vars.</td></tr>
-    <tr><td><code>/exit</code>, <code>/quit</code></td><td>Exit. Ctrl-C cancels a running answer; pressed when idle, it exits.</td></tr>
+    <tr><td><code>/exit</code>, <code>/quit</code></td><td>Exit (also Ctrl-D, or Ctrl-C twice on an empty line).</td></tr>
   </table>
+  <h3>Keys and prompt</h3>
+  <table>
+    <tr><th>Key</th><th>Action</th></tr>
+    <tr><td>Tab</td><td>Complete commands, model aliases, personas, session ids, DB subcommands and file paths.</td></tr>
+    <tr><td>↑ / ↓</td><td>Previous prompts. History is kept across restarts in <code>.agents/repl_history</code> (last 500).</td></tr>
+    <tr><td>Ctrl-C</td><td>Cancel a running answer · clear the current line · twice on an empty line to exit. In a permission prompt it means “deny”.</td></tr>
+    <tr><td>Ctrl-L</td><td>Clear the screen.</td></tr>
+  </table>
+  <p>The prompt shows the active model, persona, thinking level, database and how full the context window is, e.g. <code>granite4.2 · think:low · 42% ❯</code>. After each answer a footer shows time, tools used, tokens/s and context use. At 75% you get a warning; at 92% the conversation is compacted automatically.</p>
 </section>
 
 <section id="ref-env">

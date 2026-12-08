@@ -38,6 +38,7 @@ import {
 } from "./tool-dispatcher.ts";
 import { dbManager } from "./connectors/db-manager.ts";
 import { streamChat } from "./llm.ts";
+import { colors, createSpinner } from "./ui.ts";
 import { getModelRuntime } from "../src/runtime/model-runtime.ts";
 import type { ModelMetadata } from "../src/models/types.ts";
 
@@ -111,19 +112,6 @@ function getCachedHooksConfig(): ReturnType<typeof loadHooksConfig> {
   return _hooksConfig;
 }
 
-// ANSI color helpers
-const colors = {
-  dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
-  bold: (s: string) => `\x1b[1m${s}\x1b[0m`,
-  boldCyan: (s: string) => `\x1b[1;36m${s}\x1b[0m`,
-  boldMagenta: (s: string) => `\x1b[1;35m${s}\x1b[0m`,
-  boldYellow: (s: string) => `\x1b[1;33m${s}\x1b[0m`,
-  boldGreen: (s: string) => `\x1b[1;32m${s}\x1b[0m`,
-  cyan: (s: string) => `\x1b[36m${s}\x1b[0m`,
-  gray: (s: string) => `\x1b[90m${s}\x1b[0m`,
-  red: (s: string) => `\x1b[31m${s}\x1b[0m`,
-  green: (s: string) => `\x1b[32m${s}\x1b[0m`,
-};
 
 // Types
 type ExecutionMode = "cli" | "server" | "repl";
@@ -559,7 +547,14 @@ export async function runAgentMode(
   imagePaths?: string[],
 ): Promise<string> {
   // In server mode stdout is the JSON-RPC channel: route all progress UI to stderr
-  const ui = (text: string) => (mode === "server" ? process.stderr : process.stdout).write(text);
+  const uiStream = mode === "server" ? process.stderr : process.stdout;
+  // Spinner covers silent waits (model loading, first token, long tools); any UI output stops it first
+  const spinner = createSpinner(mode === "server" ? process.stderr : process.stdout);
+  if (mode === "server") spinner.start = () => {};
+  const ui = (text: string) => {
+    spinner.stop();
+    return uiStream.write(text);
+  };
 
   const modelRuntime = getModelRuntime();
   if (modelRuntime.listModels().length === 0) {
@@ -737,6 +732,7 @@ export async function runAgentMode(
         });
       }
 
+      spinner.start(turns === 1 ? colors.gray("Waiting for model…") : colors.gray("Thinking…"));
       const stream = streamChat(resolvedModelMetadata, {
         messages: trimContextMessages(compactedMessages),
         tools: isRestricted ? allTools : toolRegistry.getActiveSchemas(),
@@ -776,6 +772,7 @@ export async function runAgentMode(
 
       try {
         for await (const delta of stream) {
+          if (spinner.active && (delta.content || delta.reasoning || delta.toolCalls)) spinner.stop();
           if (delta.usage) usage = delta.usage;
           if ((delta.content || delta.toolCalls || delta.reasoning) && !firstTokenTime) {
             firstTokenTime = performance.now();
@@ -847,6 +844,7 @@ export async function runAgentMode(
           }
         }
       } catch (streamErr: any) {
+        spinner.stop();
         finishThinking();
         if (abort.signal.aborted || streamErr?.name === "AbortError") return "⚠️ Interrupted.";
         const msg = String(streamErr?.message ?? streamErr);
@@ -859,6 +857,7 @@ export async function runAgentMode(
         }
       }
 
+      spinner.stop();
       finishThinking();
       const streamEnd = performance.now();
 
@@ -896,6 +895,20 @@ export async function runAgentMode(
       // Final response
       if (toolCalls.length === 0) {
         const m = turnMetrics();
+        eventBus.emit({
+          type: "model.completed",
+          sessionId,
+          turn: turns,
+          model,
+          ttftMs: m.ttft_ms,
+          generationTimeMs: m.generation_time_ms,
+          tokensPerSecond: m.tokens_per_second,
+          inputTokens: m.input_tokens,
+          outputTokens: m.output_tokens,
+          contextTokens: m.context_tokens,
+          contextLimit: numCtx,
+          timestamp: new Date().toISOString(),
+        });
         recordTurnTelemetry({
           session_id: sessionId,
           turn: turns,
@@ -1057,6 +1070,7 @@ export async function runAgentMode(
           await executeHooks("pre_tool_call", { toolName, filePath, target, args }, hooksConfig);
 
           toolRegistry.activateTool(toolName);
+          spinner.start(colors.gray(`Running ${toolName}…`));
           const { result: execResult, actionSummary } = await executeTool(toolName, args, filePath, {
             sessionId,
             prompt,
@@ -1064,7 +1078,7 @@ export async function runAgentMode(
             actionLog,
             mcpClients,
             mcpMatch,
-          });
+          }).finally(() => spinner.stop());
           result = execResult;
           if (actionSummary) actionLog.push(actionSummary);
         }
@@ -1131,6 +1145,7 @@ export async function runAgentMode(
         inputTokens: m.input_tokens,
         outputTokens: m.output_tokens,
         contextTokens: m.context_tokens,
+        contextLimit: numCtx,
         timestamp: new Date().toISOString(),
       });
 
@@ -1167,6 +1182,7 @@ export async function runAgentMode(
     stateMachine.transitionTo("FAILED", { sessionId, error: String(err?.message ?? err) });
     throw err;
   } finally {
+    spinner.stop();
     if (_activeAbort === abort) _activeAbort = null;
 
     eventBus.emit({

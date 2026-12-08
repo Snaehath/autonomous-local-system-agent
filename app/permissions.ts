@@ -247,6 +247,7 @@ export async function promptUserPermission(
     // Ensure raw mode is enabled
     readline.emitKeypressEvents(process.stdin);
     const wasRaw = process.stdin.isRaw;
+    const wasPaused = process.stdin.isPaused();
     if (process.stdin.setRawMode) {
       process.stdin.setRawMode(true);
     }
@@ -257,6 +258,8 @@ export async function promptUserPermission(
       if (process.stdin.setRawMode) {
         process.stdin.setRawMode(wasRaw ?? false);
       }
+      // Restore the paused state so a one-shot (-p) run can still exit afterwards
+      if (wasPaused) process.stdin.pause();
     };
 
     const handleChoice = (action: string) => {
@@ -279,11 +282,11 @@ export async function promptUserPermission(
     const onKeypress = (_str: string, key: readline.Key) => {
       if (!key) return;
 
-      // Handle Ctrl+C
-      if (key.ctrl && key.name === "c") {
-        cleanup();
-        process.stdout.write("\n");
-        process.exit(130);
+      // Ctrl+C / Esc: deny, and let the host (e.g. the REPL) cancel the whole run via its SIGINT handler
+      if ((key.ctrl && key.name === "c") || key.name === "escape") {
+        handleChoice("deny_once");
+        if (key.ctrl) process.emit("SIGINT");
+        return;
       }
 
       // Arrow navigation

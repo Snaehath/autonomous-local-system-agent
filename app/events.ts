@@ -39,6 +39,7 @@ export type AgentEvent =
       inputTokens: number;
       outputTokens: number;
       contextTokens: number;
+      contextLimit?: number;
       timestamp: string;
     }
   | {
